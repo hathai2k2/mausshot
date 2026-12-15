@@ -42,12 +42,15 @@ StartupNotify=false
 EOF
 chmod 0644 "$DEB_STAGE/usr/share/applications/mausshot.desktop"
 
+INSTALLED_KB="$(du -sk "$DEB_STAGE/opt" "$DEB_STAGE/usr" | awk '{s+=$1} END{print s}')"
+
 cat > "$DEB_STAGE/DEBIAN/control" <<EOF
 Package: mausshot
 Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: all
+Installed-Size: ${INSTALLED_KB}
 Maintainer: hathai2k2 <hathai0217@gmail.com>
 Depends: python3 (>= 3.10), python3-pyqt5, python3-pyqt5.qtx11extras, python3-pyqt5.qtsvg, libnotify-bin, curl
 Homepage: https://github.com/hathai2k2/mausshot
