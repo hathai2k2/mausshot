@@ -1918,12 +1918,37 @@ def setup_gnome_keybind() -> tuple[bool, str]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        try:
+            cur_ss = subprocess.check_output(
+                ["gsettings", "get", "org.gnome.shell.keybindings", "screenshot"],
+                text=True,
+            ).strip()
+            if cur_ss == "['Print']":
+                subprocess.run(
+                    ["gsettings", "set", "org.gnome.shell.keybindings", "screenshot", "['<Shift>Print']"],
+                    check=False,
+                )
+        except Exception:
+            pass
         base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mausshot/"
         raw = subprocess.check_output(
             ["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"],
             text=True,
         ).strip()
         items = [] if raw.startswith("@as ") else list(ast.literal_eval(raw))
+        for item in items:
+            if item == base:
+                continue
+            other_schema = f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{item}"
+            try:
+                other_bind = subprocess.check_output(
+                    ["gsettings", "get", other_schema, "binding"],
+                    text=True,
+                ).strip()
+                if other_bind == "'Print'":
+                    subprocess.run(["gsettings", "set", other_schema, "binding", ""], check=False)
+            except Exception:
+                pass
         if base not in items:
             items.append(base)
         subprocess.run(
