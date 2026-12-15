@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="${1:-1.0.0}"
+VERSION="${VERSION#v}"
+DIST_DIR="$ROOT_DIR/dist"
+
+rm -rf "$DIST_DIR"
+mkdir -p "$DIST_DIR"
+
+# 1. Build Debian/Ubuntu .deb package
+DEB_STAGE="$DIST_DIR/deb-stage"
+mkdir -p \
+  "$DEB_STAGE/DEBIAN" \
+  "$DEB_STAGE/opt/mausshot" \
+  "$DEB_STAGE/usr/bin" \
+  "$DEB_STAGE/usr/share/applications" \
+  "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps"
+
+install -m 0755 "$ROOT_DIR/mausshot.py" "$DEB_STAGE/opt/mausshot/mausshot.py"
+install -m 0644 "$ROOT_DIR/mausshot.svg" "$DEB_STAGE/opt/mausshot/mausshot.svg"
+install -m 0644 "$ROOT_DIR/mausshot.svg" "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps/mausshot.svg"
+
+cat > "$DEB_STAGE/usr/bin/mausshot" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /opt/mausshot/mausshot.py "$@"
+EOF
+chmod 0755 "$DEB_STAGE/usr/bin/mausshot"
+
+cat > "$DEB_STAGE/usr/share/applications/mausshot.desktop" <<'EOF'
+[Desktop Entry]
+Name=MausShot
+Comment=Lightweight Lightshot-style screenshot and annotation tool
+Exec=/usr/bin/mausshot
+Icon=mausshot
+Terminal=false
+Type=Application
+Categories=Utility;Graphics;
+Keywords=screenshot;capture;lightshot;mausshot;
+StartupNotify=false
+EOF
+chmod 0644 "$DEB_STAGE/usr/share/applications/mausshot.desktop"
+
+cat > "$DEB_STAGE/DEBIAN/control" <<EOF
+Package: mausshot
+Version: ${VERSION}
+Section: utils
+Priority: optional
+Architecture: all
+Maintainer: hathai2k2 <hathai0217@gmail.com>
+Depends: python3 (>= 3.10), python3-pyqt5, python3-pyqt5.qtx11extras, python3-pyqt5.qtsvg, libnotify-bin, curl
+Homepage: https://github.com/hathai2k2/mausshot
+Description: Lightweight Lightshot-style screenshot and annotation tool for Ubuntu
+ Multi-monitor X11 screenshot overlay with floating annotation tools
+ (pen, line, arrow, rectangle, highlighter, text, pixelate blur) and
+ quick copy, save, pin, and upload actions.
+EOF
+
+cat > "$DEB_STAGE/DEBIAN/postinst" <<'EOF'
+#!/usr/bin/env bash
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+EOF
+chmod 0755 "$DEB_STAGE/DEBIAN/postinst"
+
+DEB_FILE="$DIST_DIR/mausshot_${VERSION}_all.deb"
+dpkg-deb --root-owner-group --build "$DEB_STAGE" "$DEB_FILE"
+rm -rf "$DEB_STAGE"
+
+# 2. Build portable Linux tarball
+TAR_STAGE="$DIST_DIR/mausshot-v${VERSION}-linux"
+mkdir -p "$TAR_STAGE"
+install -m 0755 "$ROOT_DIR/mausshot.py" "$TAR_STAGE/mausshot.py"
+install -m 0644 "$ROOT_DIR/mausshot.svg" "$TAR_STAGE/mausshot.svg"
+install -m 0755 "$ROOT_DIR/install.sh" "$TAR_STAGE/install.sh"
+install -m 0644 "$ROOT_DIR/requirements.txt" "$TAR_STAGE/requirements.txt"
+install -m 0644 "$ROOT_DIR/README.md" "$TAR_STAGE/README.md"
+install -m 0644 "$ROOT_DIR/LICENSE" "$TAR_STAGE/LICENSE"
+
+TAR_FILE="$DIST_DIR/mausshot-v${VERSION}-linux.tar.gz"
+tar -C "$DIST_DIR" -czf "$TAR_FILE" "mausshot-v${VERSION}-linux"
+rm -rf "$TAR_STAGE"
+
+# 3. Checksums
+(
+  cd "$DIST_DIR"
+  sha256sum "mausshot_${VERSION}_all.deb" "mausshot-v${VERSION}-linux.tar.gz" > SHA256SUMS.txt
+)
+
+echo "Built release artifacts in $DIST_DIR:"
+ls -lh "$DIST_DIR"
+cat "$DIST_DIR/SHA256SUMS.txt"

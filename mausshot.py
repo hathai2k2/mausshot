@@ -37,7 +37,7 @@ from PyQt5.QtWidgets import (
 APP_NAME = "MausShot"
 LOCK_PATH = "/tmp/mausshot.lock"
 SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
-ICON_PATH = os.path.expanduser("~/.local/share/mausshot/mausshot.svg")
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mausshot.svg")
 
 COLORS = [
     ("Đỏ", QColor(244, 67, 54)),
