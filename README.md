@@ -15,7 +15,7 @@ Lightweight Lightshot-style screenshot & annotation tool for **Linux, Windows, a
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hathai2k2/mausshot/main/setup.sh | bash
 ```
-Automatically downloads the latest `.deb` (or portable bundle), installs dependencies, and binds `PrtSc` on GNOME (`mausshot --setup-hotkey`).
+Automatically downloads the latest `.deb` (or portable bundle), installs dependencies, and binds `PrtSc` + `Ctrl+Alt+S` on GNOME (`mausshot --setup-hotkey`).
 
 ### Windows (PowerShell)
 ```powershell

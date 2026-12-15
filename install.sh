@@ -47,31 +47,10 @@ StartupNotify=false
 EOF
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
-# Bind PrtSc on Ubuntu GNOME (X11) only for the real user desktop session
+# Bind PrtSc and Ctrl+Alt+S on Ubuntu GNOME only for the real user desktop session
 REAL_HOME="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || echo "$HOME")"
 if [ "${MAUSSHOT_SKIP_KEYBIND:-0}" != "1" ] && [ "$HOME" = "$REAL_HOME" ] && command -v gsettings >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-  gsettings set org.gnome.shell.keybindings show-screenshot-ui "['<Super>Print']" || true
-  BASE="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mausshot/"
-  UPDATED_LIST="$(python3 - "$BASE" <<'PY'
-import ast, subprocess, sys
-base = sys.argv[1]
-raw = subprocess.check_output(
-    ["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"],
-    text=True,
-).strip()
-if raw.startswith("@as "):
-    items = []
-else:
-    items = list(ast.literal_eval(raw))
-if base not in items:
-    items.append(base)
-print(items)
-PY
-)"
-  gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$UPDATED_LIST" || true
-  gsettings set "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE" name "MausShot" || true
-  gsettings set "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE" command "$BIN_DIR/mausshot" || true
-  gsettings set "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE" binding "Print" || true
+  "$BIN_DIR/mausshot" --setup-hotkey || true
 fi
 
-echo "MausShot installed! Press PrtSc (Print) to capture."
+echo "MausShot installed! Press PrtSc or Ctrl+Alt+S to capture."

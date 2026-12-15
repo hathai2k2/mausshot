@@ -47,10 +47,10 @@ if command -v apt-get >/dev/null 2>&1 && [ -n "$DEB_URL" ] && [ "${MAUSSHOT_USER
       sudo apt-get install -y wl-clipboard || true
     fi
   fi
-  echo "==> Đang tự động gán phím PrtSc..."
+  echo "==> Đang tự động gán phím PrtSc và Ctrl+Alt+S..."
   /usr/bin/mausshot --setup-hotkey || true
   /usr/bin/mausshot --version || true
-  echo "==> Xong! Bấm PrtSc (Print) để chụp màn hình ngay."
+  echo "==> Xong! Bấm PrtSc (hoặc Ctrl+Alt+S) để chụp màn hình ngay."
   exit 0
 fi
 

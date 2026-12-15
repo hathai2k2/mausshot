@@ -74,7 +74,7 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 _USER_TAG = re.sub(r"[^A-Za-z0-9_]", "_", getpass.getuser() or "user")
 LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_instance_{_USER_TAG}.lock")
 TRAY_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_tray_{_USER_TAG}.lock")
@@ -1931,13 +1931,15 @@ def setup_gnome_keybind() -> tuple[bool, str]:
         except Exception:
             pass
         base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mausshot/"
+        fallback_base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mausshot-alt/"
         raw = subprocess.check_output(
             ["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"],
             text=True,
         ).strip()
         items = [] if raw.startswith("@as ") else list(ast.literal_eval(raw))
+        alt_taken = False
         for item in items:
-            if item == base:
+            if item in (base, fallback_base):
                 continue
             other_schema = f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{item}"
             try:
@@ -1947,10 +1949,14 @@ def setup_gnome_keybind() -> tuple[bool, str]:
                 ).strip()
                 if other_bind == "'Print'":
                     subprocess.run(["gsettings", "set", other_schema, "binding", ""], check=False)
+                elif other_bind.lower() == "'<ctrl><alt>s'":
+                    alt_taken = True
             except Exception:
                 pass
         if base not in items:
             items.append(base)
+        if not alt_taken and fallback_base not in items:
+            items.append(fallback_base)
         subprocess.run(
             ["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", str(items)],
             check=True,
@@ -1959,6 +1965,13 @@ def setup_gnome_keybind() -> tuple[bool, str]:
         subprocess.run(["gsettings", "set", schema, "name", "MausShot"], check=True)
         subprocess.run(["gsettings", "set", schema, "command", cmd_target], check=True)
         subprocess.run(["gsettings", "set", schema, "binding", "Print"], check=True)
+
+        if not alt_taken:
+            alt_schema = f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{fallback_base}"
+            subprocess.run(["gsettings", "set", alt_schema, "name", "MausShot (Ctrl+Alt+S)"], check=True)
+            subprocess.run(["gsettings", "set", alt_schema, "command", cmd_target], check=True)
+            subprocess.run(["gsettings", "set", alt_schema, "binding", "<Ctrl><Alt>s"], check=True)
+            return True, f"Đã gán phím PrtSc và Ctrl+Alt+S -> {cmd_target}"
         return True, f"Đã gán phím PrtSc -> {cmd_target}"
     except Exception as e:
         return False, f"Không gán được phím PrtSc: {e}"
