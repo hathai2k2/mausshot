@@ -1,4 +1,4 @@
-name: Release Linux Packages
+name: Release Cross-Platform Packages
 
 on:
   push:
@@ -7,21 +7,21 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (without v prefix, e.g. 1.0.0)'
+        description: 'Release version (without v prefix, e.g. 1.1.0)'
         required: true
-        default: '1.0.0'
+        default: '1.1.0'
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  meta:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Determine version
-        id: ver
+      - id: ver
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
@@ -32,17 +32,94 @@ jobs:
             echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build .deb and .tar.gz packages
+  build-linux:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Linux .deb and .tar.gz
         run: |
           chmod +x packaging/build-release.sh
-          ./packaging/build-release.sh "${{ steps.ver.outputs.version }}"
+          ./packaging/build-release.sh "${{ needs.meta.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/mausshot_${{ needs.meta.outputs.version }}_all.deb
+            dist/mausshot-v${{ needs.meta.outputs.version }}-linux.tar.gz
 
-      - name: Upload release assets
+  build-windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip PyQt5 pyinstaller pillow
+      - name: Generate icon and build MausShot.exe
+        shell: pwsh
+        run: |
+          python packaging/make-icon.py mausshot.svg --ico mausshot.ico
+          pyinstaller --noconfirm --clean --windowed --onefile --name MausShot --icon mausshot.ico --add-data "mausshot.svg;." mausshot.py
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item dist/MausShot.exe stage/MausShot.exe
+          Copy-Item README.md stage/README.md
+          Copy-Item LICENSE stage/LICENSE
+          Compress-Archive -Path stage/* -DestinationPath "mausshot-v${{ needs.meta.outputs.version }}-windows-x64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          path: mausshot-v${{ needs.meta.outputs.version }}-windows-x64.zip
+
+  build-macos:
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip PyQt5 pyinstaller
+      - name: Generate .icns and build MausShot.app
+        run: |
+          mkdir -p MausShot.iconset
+          for sz in 16 32 128 256 512; do
+            python packaging/make-icon.py mausshot.svg --png "MausShot.iconset/icon_${sz}x${sz}.png" --size "$sz"
+            sz2=$((sz * 2))
+            python packaging/make-icon.py mausshot.svg --png "MausShot.iconset/icon_${sz}x${sz}@2x.png" --size "$sz2"
+          done
+          iconutil -c icns MausShot.iconset -o MausShot.icns
+          pyinstaller --noconfirm --clean --windowed --onedir --name MausShot --icon MausShot.icns --osx-bundle-identifier com.hathai2k2.mausshot --add-data "mausshot.svg:." mausshot.py
+          mkdir -p stage
+          ditto dist/MausShot.app stage/MausShot.app
+          cp README.md LICENSE stage/
+          ditto -c -k --sequesterRsrc stage "mausshot-v${{ needs.meta.outputs.version }}-macos-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-package
+          path: mausshot-v${{ needs.meta.outputs.version }}-macos-arm64.zip
+
+  publish-release:
+    needs: [meta, build-linux, build-windows, build-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
+          tag_name: ${{ needs.meta.outputs.tag }}
           generate_release_notes: true
-          files: |
-            dist/mausshot_${{ steps.ver.outputs.version }}_all.deb
-            dist/mausshot-v${{ steps.ver.outputs.version }}-linux.tar.gz
-            dist/SHA256SUMS.txt
+          files: release-artifacts/*

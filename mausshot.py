@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""MausShot - Lightweight Lightshot-style screenshot & annotation tool for Ubuntu."""
+"""MausShot - Lightweight Lightshot-style screenshot & annotation tool (Linux / Windows / macOS)."""
 
 import argparse
 import ctypes
 import datetime
-import fcntl
 import math
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import urllib.request
+import uuid
 
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PyQt5.QtCore import QEvent, QLockFile, QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt5.QtGui import (
     QColor,
     QFont,
@@ -35,9 +36,10 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-LOCK_PATH = "/tmp/mausshot.lock"
+LOCK_PATH = os.path.join(tempfile.gettempdir(), "mausshot.lock")
 SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
-ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mausshot.svg")
+RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+ICON_PATH = os.path.join(RESOURCE_DIR, "mausshot.svg")
 
 COLORS = [
     ("Đỏ", QColor(244, 67, 54)),
@@ -58,31 +60,62 @@ TB_PAD = 5
 TB_GAP = 3
 
 
+def self_command(*extra_args: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *extra_args]
+    return [sys.executable, os.path.abspath(__file__), *extra_args]
+
+
 def notify(title: str, body: str) -> None:
     try:
-        icon = ICON_PATH if os.path.exists(ICON_PATH) else "camera-photo"
-        subprocess.Popen(
-            ["notify-send", "-a", APP_NAME, "-i", icon, title, body],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        if sys.platform.startswith("linux"):
+            icon = ICON_PATH if os.path.exists(ICON_PATH) else "camera-photo"
+            subprocess.Popen(
+                ["notify-send", "-a", APP_NAME, "-i", icon, title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif sys.platform == "darwin":
+            safe_title = title.replace('"', '\\"')
+            safe_body = body.replace('"', '\\"')
+            subprocess.Popen(
+                ["osascript", "-e", f'display notification "{safe_body}" with title "{safe_title}"'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif sys.platform == "win32":
+            from PyQt5.QtWidgets import QSystemTrayIcon
+
+            app = QApplication.instance()
+            if app is not None and QSystemTrayIcon.isSystemTrayAvailable():
+                tray = QSystemTrayIcon(app.windowIcon(), app)
+                tray.show()
+                tray.showMessage(title, body, QSystemTrayIcon.Information, 3500)
     except Exception:
         pass
 
 
 def spawn_detached(args: list[str]) -> None:
-    subprocess.Popen(
-        args,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-    )
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(args, **kwargs)
 
 
 def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
     """Ask the X11 window manager to fullscreen across all monitors without grabbing input."""
+    if not sys.platform.startswith("linux"):
+        return
     dpy_ptr = None
     xlib = None
     try:
@@ -1147,12 +1180,20 @@ class MausShotOverlay(QWidget):
             pm = self.render_cropped_pixmap()
             if not pm:
                 return
-            fd, tmp_path = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
-            os.close(fd)
-            pm.save(tmp_path, "PNG")
-            self.hide_overlay()
-            spawn_detached([sys.executable, os.path.abspath(__file__), "--serve-clipboard", tmp_path])
-            notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
+            if sys.platform.startswith("linux"):
+                fd, tmp_path = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
+                os.close(fd)
+                pm.save(tmp_path, "PNG")
+                self.hide_overlay()
+                spawn_detached(self_command("--serve-clipboard", tmp_path))
+                notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
+                QApplication.quit()
+            else:
+                QApplication.clipboard().setPixmap(pm)
+                self.hide_overlay()
+                notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
+                QTimer.singleShot(250, QApplication.quit)
+                return
         except Exception as e:
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi copy ảnh: {e}")
@@ -1207,7 +1248,7 @@ class MausShotOverlay(QWidget):
             os.close(fd)
             pm.save(tmp_path, "PNG")
             self.hide_overlay()
-            spawn_detached([sys.executable, os.path.abspath(__file__), "--pin", tmp_path])
+            spawn_detached(self_command("--pin", tmp_path))
         except Exception as e:
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi ghim ảnh: {e}")
@@ -1222,7 +1263,7 @@ class MausShotOverlay(QWidget):
             os.close(fd)
             pm.save(tmp_path, "PNG")
             self.hide_overlay()
-            spawn_detached([sys.executable, os.path.abspath(__file__), "--upload", tmp_path])
+            spawn_detached(self_command("--upload", tmp_path))
         except Exception as e:
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi upload ảnh: {e}")
@@ -1272,26 +1313,37 @@ def run_text_clipboard_server(text: str) -> None:
 
 
 def run_upload(png_path: str) -> None:
+    app = QApplication(sys.argv)
+    if os.path.exists(ICON_PATH):
+        app.setWindowIcon(QIcon(ICON_PATH))
     notify(APP_NAME, "Đang upload ảnh...")
     url = ""
     try:
-        res = subprocess.run(
-            [
-                "curl",
-                "-fsSL",
-                "--max-time",
-                "20",
-                "-F",
-                "reqtype=fileupload",
-                "-F",
-                f"fileToUpload=@{png_path}",
-                "https://catbox.moe/user/api.php",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
+        boundary = f"----MausShotBoundary{uuid.uuid4().hex}"
+        with open(png_path, "rb") as f:
+            img_bytes = f.read()
+        parts = [
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="reqtype"\r\n\r\n'
+            f"fileupload\r\n".encode("utf-8"),
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="fileToUpload"; filename="screenshot.png"\r\n'
+            f"Content-Type: image/png\r\n\r\n".encode("utf-8"),
+            img_bytes,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ]
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            "https://catbox.moe/user/api.php",
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "MausShot/1.1",
+            },
+            method="POST",
         )
-        url = res.stdout.strip()
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            url = resp.read().decode("utf-8", errors="replace").strip()
     except Exception as e:
         os.makedirs(SAVE_DIR, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -1310,7 +1362,23 @@ def run_upload(png_path: str) -> None:
 
     if url.startswith("http"):
         notify(APP_NAME, f"Upload xong & đã copy link: {url}")
-        run_text_clipboard_server(url)
+        cb = app.clipboard()
+        cb.setText(url)
+        if sys.platform.startswith("linux"):
+            state = {"seen_first": False}
+
+            def on_data_changed() -> None:
+                if not state["seen_first"]:
+                    state["seen_first"] = True
+                    return
+                app.quit()
+
+            cb.dataChanged.connect(on_data_changed)
+            QTimer.singleShot(1800 * 1000, app.quit)
+            app.exec_()
+        else:
+            QTimer.singleShot(300, app.quit)
+            app.exec_()
     else:
         notify(APP_NAME, f"Upload lỗi phản hồi: {url[:80]}")
 
@@ -1342,10 +1410,13 @@ class PinWindow(QLabel):
         if event.key() == Qt.Key_Escape:
             QApplication.quit()
         elif (event.modifiers() & Qt.ControlModifier) and event.key() == Qt.Key_C:
-            fd, tmp = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
-            os.close(fd)
-            self.pm.save(tmp, "PNG")
-            spawn_detached([sys.executable, os.path.abspath(__file__), "--serve-clipboard", tmp])
+            if sys.platform.startswith("linux"):
+                fd, tmp = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
+                os.close(fd)
+                self.pm.save(tmp, "PNG")
+                spawn_detached(self_command("--serve-clipboard", tmp))
+            else:
+                QApplication.clipboard().setPixmap(self.pm)
             notify(APP_NAME, "Đã copy ảnh ghim vào clipboard")
 
 
@@ -1361,6 +1432,29 @@ def run_pin_window(png_path: str) -> None:
     win = PinWindow(pm)
     win.show()
     app.exec_()
+
+
+def capture_virtual_desktop(app: QApplication) -> tuple[QPixmap, QRect, list[QRect]]:
+    primary = app.primaryScreen()
+    if primary is None:
+        return QPixmap(), QRect(), []
+    vgeom = primary.virtualGeometry()
+    monitors = [s.geometry().translated(-vgeom.topLeft()) for s in app.screens()]
+
+    if sys.platform == "darwin":
+        canvas = QPixmap(vgeom.size())
+        canvas.fill(Qt.black)
+        painter = QPainter(canvas)
+        for s in app.screens():
+            spm = s.grabWindow(0)
+            if not spm.isNull():
+                rel = s.geometry().translated(-vgeom.topLeft())
+                painter.drawPixmap(rel, spm)
+        painter.end()
+        return canvas, vgeom, monitors
+
+    full_pixmap = primary.grabWindow(0, vgeom.x(), vgeom.y(), vgeom.width(), vgeom.height())
+    return full_pixmap, vgeom, monitors
 
 
 def main() -> None:
@@ -1380,28 +1474,20 @@ def main() -> None:
         run_upload(args.upload)
         return
 
-    lock_fp = open(LOCK_PATH, "w")
-    try:
-        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    lock_file = QLockFile(LOCK_PATH)
+    lock_file.setStaleLockTime(0)
+    if not lock_file.tryLock(10):
         return
 
     app = QApplication(sys.argv)
     if os.path.exists(ICON_PATH):
         app.setWindowIcon(QIcon(ICON_PATH))
 
-    primary = app.primaryScreen()
-    if primary is None:
-        notify(APP_NAME, "Không tìm thấy màn hình X11.")
-        sys.exit(1)
-
-    vgeom = primary.virtualGeometry()
-    full_pixmap = primary.grabWindow(0, vgeom.x(), vgeom.y(), vgeom.width(), vgeom.height())
+    full_pixmap, vgeom, monitors = capture_virtual_desktop(app)
     if full_pixmap.isNull():
         notify(APP_NAME, "Không chụp được màn hình.")
         sys.exit(1)
 
-    monitors = [s.geometry().translated(-vgeom.topLeft()) for s in app.screens()]
     overlay = MausShotOverlay(full_pixmap, vgeom, monitors)
 
     def handle_signal(_signum, _frame) -> None:
@@ -1424,8 +1510,12 @@ def main() -> None:
 
     sys.excepthook = handle_exception
 
-    overlay.showFullScreen()
+    if sys.platform.startswith("linux"):
+        overlay.showFullScreen()
+    else:
+        overlay.show()
     app.exec_()
+    lock_file.unlock()
 
 
 if __name__ == "__main__":
