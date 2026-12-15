@@ -38,13 +38,13 @@ if command -v apt-get >/dev/null 2>&1 && [ -n "$DEB_URL" ] && [ "${MAUSSHOT_USER
     sudo apt-get update -qq < /dev/tty
     sudo apt-get install -y "$DEB_FILE" < /dev/tty
     if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-      sudo apt-get install -y wl-clipboard qtwayland5 < /dev/tty || true
+      sudo apt-get install -y wl-clipboard < /dev/tty || true
     fi
   else
     sudo apt-get update -qq
     sudo apt-get install -y "$DEB_FILE"
     if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-      sudo apt-get install -y wl-clipboard qtwayland5 || true
+      sudo apt-get install -y wl-clipboard || true
     fi
   fi
   echo "==> Đang tự động gán phím PrtSc..."

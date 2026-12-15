@@ -16,6 +16,19 @@ import tempfile
 import urllib.request
 import uuid
 
+# On Linux Wayland sessions with XWayland available, prefer xcb so fullscreen
+# multi-monitor geometry, global cursor coords, and window activation work reliably.
+if (
+    sys.platform.startswith("linux")
+    and not os.environ.get("QT_QPA_PLATFORM")
+    and os.environ.get("DISPLAY")
+    and (
+        os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY"))
+    )
+):
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
+
 from PyQt5.QtCore import (
     QAbstractNativeEventFilter,
     QBuffer,
@@ -61,7 +74,7 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 _USER_TAG = re.sub(r"[^A-Za-z0-9_]", "_", getpass.getuser() or "user")
 LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_instance_{_USER_TAG}.lock")
 TRAY_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_tray_{_USER_TAG}.lock")
@@ -645,7 +658,9 @@ class MausShotOverlay(QWidget):
         if self.isVisible():
             if is_xcb_platform():
                 apply_x11_fullscreen_all_monitors(self)
-            self.activateWindow()
+            app_inst = QApplication.instance()
+            if app_inst is None or not app_inst.platformName().startswith("wayland"):
+                self.activateWindow()
             self.raise_()
             if self.text_editor is None:
                 self.setFocus()
