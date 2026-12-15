@@ -18,7 +18,11 @@ import uuid
 
 from PyQt5.QtCore import (
     QAbstractNativeEventFilter,
+    QBuffer,
+    QByteArray,
     QEvent,
+    QEventLoop,
+    QIODevice,
     QLockFile,
     QObject,
     QPoint,
@@ -27,6 +31,8 @@ from PyQt5.QtCore import (
     QRectF,
     Qt,
     QTimer,
+    QUrl,
+    pyqtSlot,
     pyqtSignal,
 )
 from PyQt5.QtGui import (
@@ -89,6 +95,58 @@ def is_wayland() -> bool:
         os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
         or bool(os.environ.get("WAYLAND_DISPLAY"))
     )
+
+
+def is_xcb_platform() -> bool:
+    app = QApplication.instance()
+    return bool(app is not None and app.platformName().startswith("xcb"))
+
+
+def show_overlay_for_platform(overlay: "MausShotOverlay") -> None:
+    if sys.platform.startswith("linux"):
+        overlay.showFullScreen()
+    else:
+        overlay.show()
+
+
+def copy_pixmap_linux(pm: QPixmap) -> None:
+    if is_wayland() and shutil.which("wl-copy"):
+        try:
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QIODevice.WriteOnly)
+            pm.save(buf, "PNG")
+            buf.close()
+            proc = subprocess.Popen(
+                ["wl-copy", "-t", "image/png"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            if proc.stdin is not None:
+                proc.stdin.write(bytes(ba))
+                proc.stdin.close()
+            proc.wait(timeout=2)
+            return
+        except Exception:
+            pass
+
+    fd, tmp_path = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
+    os.close(fd)
+    pm.save(tmp_path, "PNG")
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "start_new_session": True,
+    }
+    if is_wayland() and os.environ.get("DISPLAY"):
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "xcb"
+        kwargs["env"] = env
+    subprocess.Popen(self_command("--serve-clipboard", tmp_path), **kwargs)
 
 
 def build_app_icon() -> QIcon:
@@ -559,7 +617,11 @@ class MausShotOverlay(QWidget):
         self.active_annotation: Annotation | None = None
         self.text_editor: InlineTextEditor | None = None
 
-        self.mouse_pos = QPointF(self.mapFromGlobal(QGuiApplication.primaryScreen().availableGeometry().center()))
+        primary_scr = QGuiApplication.primaryScreen()
+        if primary_scr is not None:
+            self.mouse_pos = QPointF(self.mapFromGlobal(primary_scr.availableGeometry().center()))
+        else:
+            self.mouse_pos = QPointF(self.total_w / 2.0, self.total_h / 2.0)
         from PyQt5.QtGui import QCursor
         gp = QCursor.pos()
         self.mouse_pos = QPointF(gp.x() - vgeom.x(), gp.y() - vgeom.y())
@@ -580,7 +642,7 @@ class MausShotOverlay(QWidget):
 
     def _ensure_focus(self) -> None:
         if self.isVisible():
-            if not is_wayland():
+            if is_xcb_platform():
                 apply_x11_fullscreen_all_monitors(self)
             self.activateWindow()
             self.raise_()
@@ -1250,11 +1312,8 @@ class MausShotOverlay(QWidget):
             if not pm:
                 return
             if sys.platform.startswith("linux"):
-                fd, tmp_path = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
-                os.close(fd)
-                pm.save(tmp_path, "PNG")
                 self.hide_overlay()
-                spawn_detached(self_command("--serve-clipboard", tmp_path))
+                copy_pixmap_linux(pm)
                 notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
                 self._finish_session()
             else:
@@ -1483,10 +1542,7 @@ class PinWindow(QLabel):
             QApplication.quit()
         elif (event.modifiers() & Qt.ControlModifier) and event.key() == Qt.Key_C:
             if sys.platform.startswith("linux"):
-                fd, tmp = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
-                os.close(fd)
-                self.pm.save(tmp, "PNG")
-                spawn_detached(self_command("--serve-clipboard", tmp))
+                copy_pixmap_linux(self.pm)
             else:
                 QApplication.clipboard().setPixmap(self.pm)
             notify(APP_NAME, "Đã copy ảnh ghim vào clipboard")
@@ -1506,18 +1562,110 @@ def run_pin_window(png_path: str) -> None:
     app.exec_()
 
 
+def _capture_wayland_portal(vgeom: QRect) -> QPixmap:
+    try:
+        from PyQt5.QtDBus import QDBusConnection, QDBusMessage, QDBusObjectPath
+    except Exception:
+        return QPixmap()
+
+    bus = QDBusConnection.sessionBus()
+    if not bus.isConnected():
+        return QPixmap()
+
+    token = f"mausshot_{uuid.uuid4().hex[:12]}"
+    sender = bus.baseService().lstrip(":").replace(".", "_")
+    req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+
+    loop = QEventLoop()
+    state = {"uri": ""}
+
+    class _PortalReceiver(QObject):
+        @pyqtSlot(QDBusMessage)
+        def on_response(self, msg: QDBusMessage) -> None:
+            args = msg.arguments()
+            if len(args) >= 2 and int(args[0]) == 0 and isinstance(args[1], dict):
+                state["uri"] = str(args[1].get("uri", ""))
+            loop.quit()
+
+    receiver = _PortalReceiver()
+    connected_paths = [req_path]
+    bus.connect(
+        "org.freedesktop.portal.Desktop",
+        req_path,
+        "org.freedesktop.portal.Request",
+        "Response",
+        receiver.on_response,
+    )
+
+    msg = QDBusMessage.createMethodCall(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Screenshot",
+        "Screenshot",
+    )
+    msg.setArguments(["", {"handle_token": token, "interactive": False}])
+    reply = bus.call(msg)
+    if reply.type() == QDBusMessage.ErrorMessage:
+        bus.disconnect(
+            "org.freedesktop.portal.Desktop",
+            req_path,
+            "org.freedesktop.portal.Request",
+            "Response",
+            receiver.on_response,
+        )
+        return QPixmap()
+
+    if reply.arguments():
+        ret_obj = reply.arguments()[0]
+        actual_path = ret_obj.path() if isinstance(ret_obj, QDBusObjectPath) else str(ret_obj)
+        if actual_path and actual_path != req_path:
+            connected_paths.append(actual_path)
+            bus.connect(
+                "org.freedesktop.portal.Desktop",
+                actual_path,
+                "org.freedesktop.portal.Request",
+                "Response",
+                receiver.on_response,
+            )
+
+    QTimer.singleShot(15000, loop.quit)
+    loop.exec_()
+
+    for p in connected_paths:
+        bus.disconnect(
+            "org.freedesktop.portal.Desktop",
+            p,
+            "org.freedesktop.portal.Request",
+            "Response",
+            receiver.on_response,
+        )
+
+    uri = state["uri"]
+    if not uri:
+        return QPixmap()
+    local_path = QUrl(uri).toLocalFile() if uri.startswith("file://") else uri
+    if not local_path or not os.path.exists(local_path):
+        return QPixmap()
+    pm = QPixmap(local_path)
+    try:
+        os.remove(local_path)
+    except OSError:
+        pass
+    if not pm.isNull() and pm.size() != vgeom.size() and not vgeom.size().isEmpty():
+        pm = pm.scaled(vgeom.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    return pm
+
+
 def _capture_wayland_pixmap(vgeom: QRect) -> QPixmap:
     fd, tmp_png = tempfile.mkstemp(prefix="mausshot_wl_", suffix=".png")
     os.close(fd)
     try:
-        candidates: list[list[str]] = []
+        fast_cmds: list[list[str]] = []
         if shutil.which("grim"):
-            candidates.append(["grim", tmp_png])
+            fast_cmds.append(["grim", tmp_png])
         if shutil.which("spectacle"):
-            candidates.append(["spectacle", "-b", "-n", "-f", "-o", tmp_png])
-        if shutil.which("gnome-screenshot"):
-            candidates.append(["gnome-screenshot", "-f", tmp_png])
-        for cmd in candidates:
+            fast_cmds.append(["spectacle", "-b", "-n", "-f", "-o", tmp_png])
+        for cmd in fast_cmds:
             try:
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
                 if res.returncode == 0 and os.path.exists(tmp_png) and os.path.getsize(tmp_png) > 0:
@@ -1533,6 +1681,30 @@ def _capture_wayland_pixmap(vgeom: QRect) -> QPixmap:
             os.remove(tmp_png)
         except OSError:
             pass
+
+    portal_pm = _capture_wayland_portal(vgeom)
+    if not portal_pm.isNull():
+        return portal_pm
+
+    if shutil.which("gnome-screenshot"):
+        fd2, tmp_png2 = tempfile.mkstemp(prefix="mausshot_wl_gs_", suffix=".png")
+        os.close(fd2)
+        try:
+            res = subprocess.run(["gnome-screenshot", "-f", tmp_png2], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if res.returncode == 0 and os.path.exists(tmp_png2) and os.path.getsize(tmp_png2) > 0:
+                pm = QPixmap(tmp_png2)
+                if not pm.isNull():
+                    if pm.size() != vgeom.size() and not vgeom.size().isEmpty():
+                        pm = pm.scaled(vgeom.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    return pm
+        except Exception:
+            pass
+        finally:
+            try:
+                os.remove(tmp_png2)
+            except OSError:
+                pass
+
     return QPixmap()
 
 
@@ -1952,10 +2124,7 @@ class MausShotTrayApp(QObject):
             notify(APP_NAME, "Không chụp được màn hình.")
             return
         self.overlay = MausShotOverlay(full_pixmap, vgeom, monitors, on_done=self._on_overlay_done)
-        if sys.platform.startswith("linux") and not is_wayland():
-            self.overlay.showFullScreen()
-        else:
-            self.overlay.show()
+        show_overlay_for_platform(self.overlay)
 
     def _on_overlay_done(self) -> None:
         self.overlay = None
@@ -2018,10 +2187,7 @@ def run_capture_once() -> None:
 
     sys.excepthook = handle_exception
 
-    if sys.platform.startswith("linux") and not is_wayland():
-        overlay.showFullScreen()
-    else:
-        overlay.show()
+    show_overlay_for_platform(overlay)
     app.exec_()
     lock_file.unlock()
 

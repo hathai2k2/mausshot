@@ -35,9 +35,7 @@ if command -v apt-get >/dev/null 2>&1 && [ -n "$DEB_URL" ] && [ "${MAUSSHOT_USER
   sudo apt-get update -qq
   sudo apt-get install -y "$DEB_FILE"
   if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    if ! command -v grim >/dev/null 2>&1 && ! command -v gnome-screenshot >/dev/null 2>&1; then
-      sudo apt-get install -y gnome-screenshot || true
-    fi
+    sudo apt-get install -y wl-clipboard qtwayland5 || true
   fi
   echo "==> Đang tự động gán phím PrtSc..."
   mausshot --setup-hotkey || true

@@ -53,6 +53,7 @@ Architecture: all
 Installed-Size: ${INSTALLED_KB}
 Maintainer: hathai2k2 <hathai0217@gmail.com>
 Depends: python3 (>= 3.10), python3-pyqt5, python3-pyqt5.qtx11extras, python3-pyqt5.qtsvg, libnotify-bin, curl
+Recommends: wl-clipboard, qtwayland5
 Homepage: https://github.com/hathai2k2/mausshot
 Description: Lightweight Lightshot-style screenshot and annotation tool for Ubuntu
  Multi-monitor X11 screenshot overlay with floating annotation tools
