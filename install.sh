@@ -5,14 +5,31 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 APPS_DIR="$HOME/.local/share/applications"
 
-python3 -m venv "$APP_DIR/.venv"
-"$APP_DIR/.venv/bin/pip" install --upgrade pip
-"$APP_DIR/.venv/bin/pip" install -r "$APP_DIR/requirements.txt"
+PYTHON_BIN="python3"
+if python3 -c "import PyQt5.QtWidgets, PyQt5.QtX11Extras, PyQt5.QtSvg" >/dev/null 2>&1; then
+  PYTHON_BIN="$(command -v python3)"
+elif command -v uv >/dev/null 2>&1; then
+  uv venv "$APP_DIR/.venv" --python 3
+  uv pip install --python "$APP_DIR/.venv/bin/python" -r "$APP_DIR/requirements.txt"
+  PYTHON_BIN="$APP_DIR/.venv/bin/python"
+elif python3 -m venv "$APP_DIR/.venv" >/dev/null 2>&1; then
+  "$APP_DIR/.venv/bin/pip" install --upgrade pip
+  "$APP_DIR/.venv/bin/pip" install -r "$APP_DIR/requirements.txt"
+  PYTHON_BIN="$APP_DIR/.venv/bin/python"
+elif command -v pip3 >/dev/null 2>&1; then
+  rm -rf "$APP_DIR/.venv"
+  pip3 install --user --break-system-packages -r "$APP_DIR/requirements.txt"
+  PYTHON_BIN="$(command -v python3)"
+else
+  rm -rf "$APP_DIR/.venv"
+  echo "Missing PyQt5 and python3-venv. Install via: sudo apt install -y python3-pyqt5 python3-pyqt5.qtx11extras python3-pyqt5.qtsvg" >&2
+  exit 1
+fi
 
 mkdir -p "$BIN_DIR" "$APPS_DIR"
 cat > "$BIN_DIR/mausshot" <<EOF
 #!/usr/bin/env bash
-exec "$APP_DIR/.venv/bin/python" "$APP_DIR/mausshot.py" "\$@"
+exec "$PYTHON_BIN" "$APP_DIR/mausshot.py" "\$@"
 EOF
 chmod +x "$BIN_DIR/mausshot" "$APP_DIR/mausshot.py"
 

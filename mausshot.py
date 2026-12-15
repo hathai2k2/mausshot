@@ -36,7 +36,7 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-LOCK_PATH = os.path.join(tempfile.gettempdir(), "mausshot.lock")
+LOCK_PATH = os.path.join(tempfile.gettempdir(), "mausshot_instance.lock")
 SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
 RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(RESOURCE_DIR, "mausshot.svg")
@@ -1457,6 +1457,51 @@ def capture_virtual_desktop(app: QApplication) -> tuple[QPixmap, QRect, list[QRe
     return full_pixmap, vgeom, monitors
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            code = ctypes.c_ulong(0)
+            ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+            k32.CloseHandle(handle)
+            return bool(ok and code.value == 259)  # STILL_ACTIVE
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def acquire_single_instance_lock(lock_path: str) -> QLockFile | None:
+    lock_file = QLockFile(lock_path)
+    lock_file.setStaleLockTime(0)
+    if lock_file.tryLock(10):
+        return lock_file
+    ok, pid, _host, _app = lock_file.getLockInfo()
+    if not ok or not _is_pid_alive(int(pid)):
+        try:
+            lock_file.removeStaleLockFile()
+        except Exception:
+            pass
+        if os.path.exists(lock_path) and (not ok or not _is_pid_alive(int(pid))):
+            try:
+                os.remove(lock_path)
+            except OSError:
+                pass
+        if lock_file.tryLock(10):
+            return lock_file
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--serve-clipboard", metavar="PNG", help="Internal clipboard server")
@@ -1474,9 +1519,8 @@ def main() -> None:
         run_upload(args.upload)
         return
 
-    lock_file = QLockFile(LOCK_PATH)
-    lock_file.setStaleLockTime(0)
-    if not lock_file.tryLock(10):
+    lock_file = acquire_single_instance_lock(LOCK_PATH)
+    if lock_file is None:
         return
 
     app = QApplication(sys.argv)
