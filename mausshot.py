@@ -33,7 +33,6 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QWidget,
 )
-from PyQt5.QtX11Extras import QX11Info
 
 APP_NAME = "MausShot"
 LOCK_PATH = "/tmp/mausshot.lock"
@@ -84,15 +83,13 @@ def spawn_detached(args: list[str]) -> None:
 
 def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
     """Ask the X11 window manager to fullscreen across all monitors without grabbing input."""
+    dpy_ptr = None
+    xlib = None
     try:
-        dpy = QX11Info.display()
-        if not dpy:
-            return
-        dpy_ptr = ctypes.c_void_p(int(dpy))
-        win_id = ctypes.c_ulong(int(widget.winId()))
-        root_id = ctypes.c_ulong(int(QX11Info.appRootWindow()))
-
         xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        xlib.XOpenDisplay.restype = ctypes.c_void_p
+        xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        xlib.XDefaultRootWindow.restype = ctypes.c_ulong
         xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
         xlib.XInternAtom.restype = ctypes.c_ulong
         xlib.XSendEvent.argtypes = [
@@ -104,6 +101,13 @@ def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
         ]
         xlib.XSendEvent.restype = ctypes.c_int
         xlib.XFlush.argtypes = [ctypes.c_void_p]
+        xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        dpy_ptr = xlib.XOpenDisplay(None)
+        if not dpy_ptr:
+            return
+        win_id = ctypes.c_ulong(int(widget.winId()))
+        root_id = ctypes.c_ulong(xlib.XDefaultRootWindow(dpy_ptr))
 
         class XClientMessageData(ctypes.Union):
             _fields_ = [("l", ctypes.c_long * 5)]
@@ -177,6 +181,12 @@ def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
         xlib.XFlush(dpy_ptr)
     except Exception:
         pass
+    finally:
+        if xlib is not None and dpy_ptr:
+            try:
+                xlib.XCloseDisplay(dpy_ptr)
+            except Exception:
+                pass
 
 
 def clamp(val: float, lo: float, hi: float) -> float:
@@ -474,12 +484,14 @@ class MausShotOverlay(QWidget):
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setGeometry(vgeom)
         self.setCursor(Qt.CrossCursor)
 
     def _ensure_focus(self) -> None:
         if self.isVisible():
+            apply_x11_fullscreen_all_monitors(self)
             self.activateWindow()
             self.raise_()
             if self.text_editor is None:
@@ -487,7 +499,6 @@ class MausShotOverlay(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        apply_x11_fullscreen_all_monitors(self)
         self._ensure_focus()
         QTimer.singleShot(50, self._ensure_focus)
 
@@ -1413,7 +1424,7 @@ def main() -> None:
 
     sys.excepthook = handle_exception
 
-    overlay.show()
+    overlay.showFullScreen()
     app.exec_()
 
 
