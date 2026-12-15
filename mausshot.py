@@ -61,6 +61,7 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
+APP_VERSION = "1.2.2"
 _USER_TAG = re.sub(r"[^A-Za-z0-9_]", "_", getpass.getuser() or "user")
 LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_instance_{_USER_TAG}.lock")
 TRAY_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_tray_{_USER_TAG}.lock")
@@ -1888,9 +1889,13 @@ def setup_gnome_keybind() -> tuple[bool, str]:
     try:
         import ast
 
-        cmd_target = shutil.which("mausshot") or os.path.expanduser("~/.local/bin/mausshot")
-        if not os.path.exists(cmd_target):
-            cmd_target = " ".join(self_command("--capture"))
+        this_file = os.path.abspath(__file__)
+        if this_file.startswith("/opt/mausshot/") and os.path.exists("/usr/bin/mausshot"):
+            cmd_target = "/usr/bin/mausshot"
+        else:
+            cmd_target = shutil.which("mausshot") or os.path.expanduser("~/.local/bin/mausshot")
+            if not os.path.exists(cmd_target):
+                cmd_target = " ".join(self_command("--capture"))
 
         subprocess.run(
             ["gsettings", "set", "org.gnome.shell.keybindings", "show-screenshot-ui", "['<Super>Print']"],
@@ -2244,7 +2249,12 @@ def main() -> None:
     parser.add_argument("--capture", action="store_true", help="Capture screen immediately")
     parser.add_argument("--setup-hotkey", action="store_true", help="Bind PrtSc key on GNOME desktop (Linux)")
     parser.add_argument("--autostart", choices=("on", "off"), help="Enable or disable login autostart")
+    parser.add_argument("--version", action="store_true", help="Print MausShot version")
     args = parser.parse_args()
+
+    if args.version:
+        print(f"{APP_NAME} {APP_VERSION}")
+        return
 
     if args.serve_clipboard:
         run_clipboard_server(args.serve_clipboard)

@@ -31,14 +31,25 @@ if command -v apt-get >/dev/null 2>&1 && [ -n "$DEB_URL" ] && [ "${MAUSSHOT_USER
   echo "==> Tải gói .deb: $DEB_URL"
   DEB_FILE="$TMP_DIR/mausshot.deb"
   curl -fsSL "$DEB_URL" -o "$DEB_FILE"
+  echo "==> Dọn launcher bản cài user cũ (nếu có) để tránh trùng PATH..."
+  rm -f "$HOME/.local/bin/mausshot" "$HOME/.local/share/applications/mausshot.desktop"
   echo "==> Cài đặt MausShot bằng apt (có thể cần nhập mật khẩu sudo)..."
-  sudo apt-get update -qq
-  sudo apt-get install -y "$DEB_FILE"
-  if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    sudo apt-get install -y wl-clipboard qtwayland5 || true
+  if [ -r /dev/tty ]; then
+    sudo apt-get update -qq < /dev/tty
+    sudo apt-get install -y "$DEB_FILE" < /dev/tty
+    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+      sudo apt-get install -y wl-clipboard qtwayland5 < /dev/tty || true
+    fi
+  else
+    sudo apt-get update -qq
+    sudo apt-get install -y "$DEB_FILE"
+    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+      sudo apt-get install -y wl-clipboard qtwayland5 || true
+    fi
   fi
   echo "==> Đang tự động gán phím PrtSc..."
-  mausshot --setup-hotkey || true
+  /usr/bin/mausshot --setup-hotkey || true
+  /usr/bin/mausshot --version || true
   echo "==> Xong! Bấm PrtSc (Print) để chụp màn hình ngay."
   exit 0
 fi
