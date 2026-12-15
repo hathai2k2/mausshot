@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+"""MausShot - Lightweight Lightshot-style screenshot & annotation tool for Ubuntu."""
+
+import argparse
+import datetime
+import fcntl
+import math
+import os
+import subprocess
+import sys
+import tempfile
+
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PyQt5.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
+from PyQt5.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QLabel,
+    QPlainTextEdit,
+    QWidget,
+)
+
+APP_NAME = "MausShot"
+LOCK_PATH = "/tmp/mausshot.lock"
+SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
+ICON_PATH = os.path.expanduser("~/.local/share/mausshot/mausshot.svg")
+
+COLORS = [
+    ("Đỏ", QColor(244, 67, 54)),
+    ("Cam", QColor(255, 152, 0)),
+    ("Vàng", QColor(255, 235, 59)),
+    ("Xanh lá", QColor(76, 175, 80)),
+    ("Cyan", QColor(0, 188, 212)),
+    ("Xanh dương", QColor(33, 150, 243)),
+    ("Tím", QColor(156, 39, 176)),
+    ("Trắng", QColor(255, 255, 255)),
+    ("Đen", QColor(20, 20, 24)),
+]
+
+STROKE_SIZES = [2.5, 4.5, 8.0]
+
+BTN_SIZE = 32
+TB_PAD = 5
+TB_GAP = 3
+
+
+def notify(title: str, body: str) -> None:
+    try:
+        icon = ICON_PATH if os.path.exists(ICON_PATH) else "camera-photo"
+        subprocess.Popen(
+            ["notify-send", "-a", APP_NAME, "-i", icon, title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def spawn_detached(args: list[str]) -> None:
+    subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def make_pixelated_pixmap(full_pm: QPixmap, rect: QRect, block: int = 10) -> QPixmap | None:
+    bounded = rect.intersected(full_pm.rect())
+    if bounded.width() <= 1 or bounded.height() <= 1:
+        return None
+    sub = full_pm.copy(bounded)
+    dw = max(1, bounded.width() // block)
+    dh = max(1, bounded.height() // block)
+    small = sub.scaled(dw, dh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    return small.scaled(bounded.width(), bounded.height(), Qt.IgnoreAspectRatio, Qt.FastTransformation)
+
+
+class Annotation:
+    def __init__(self, kind: str, color: QColor, width: float):
+        self.kind = kind
+        self.color = QColor(color)
+        self.width = width
+        self.points: list[QPointF] = []
+        self.start = QPointF()
+        self.end = QPointF()
+        self.text = ""
+        self.pixel_pixmap: QPixmap | None = None
+        self.pixel_rect = QRect()
+
+    def draw(self, painter: QPainter, offset: QPointF = QPointF(0, 0), show_blur_guide: bool = False) -> None:
+        painter.save()
+        painter.translate(-offset)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        if self.kind == "pen":
+            if len(self.points) >= 2:
+                pen = QPen(self.color, self.width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                path = QPainterPath(self.points[0])
+                for pt in self.points[1:]:
+                    path.lineTo(pt)
+                painter.drawPath(path)
+            elif len(self.points) == 1:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(self.color)
+                r = self.width / 2.0
+                painter.drawEllipse(self.points[0], r, r)
+
+        elif self.kind == "highlight":
+            if len(self.points) >= 2:
+                c = QColor(self.color)
+                c.setAlpha(95)
+                pen = QPen(c, self.width * 4.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                path = QPainterPath(self.points[0])
+                for pt in self.points[1:]:
+                    path.lineTo(pt)
+                painter.drawPath(path)
+
+        elif self.kind == "line":
+            pen = QPen(self.color, self.width, Qt.SolidLine, Qt.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(self.start, self.end)
+
+        elif self.kind == "arrow":
+            dx = self.end.x() - self.start.x()
+            dy = self.end.y() - self.start.y()
+            length = math.hypot(dx, dy)
+            if length > 1.0:
+                ux, uy = dx / length, dy / length
+                head_len = min(length * 0.65, max(13.0, self.width * 3.8))
+                head_w = head_len * 0.48
+                bx = self.end.x() - ux * head_len * 0.72
+                by = self.end.y() - uy * head_len * 0.72
+
+                pen = QPen(self.color, self.width, Qt.SolidLine, Qt.RoundCap)
+                painter.setPen(pen)
+                painter.drawLine(self.start, QPointF(bx, by))
+
+                px, py = -uy, ux
+                p1 = QPointF(self.end.x() - ux * head_len + px * head_w, self.end.y() - uy * head_len + py * head_w)
+                p2 = QPointF(self.end.x() - ux * head_len - px * head_w, self.end.y() - uy * head_len - py * head_w)
+                notch = QPointF(self.end.x() - ux * head_len * 0.78, self.end.y() - uy * head_len * 0.78)
+
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(self.color)
+                painter.drawPolygon(QPolygonF([self.end, p1, notch, p2]))
+
+        elif self.kind == "rect":
+            r = QRectF(self.start, self.end).normalized()
+            pen = QPen(self.color, self.width, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(r)
+
+        elif self.kind == "blur":
+            if self.pixel_pixmap is not None and not self.pixel_rect.isEmpty():
+                painter.drawPixmap(self.pixel_rect.topLeft(), self.pixel_pixmap)
+                if show_blur_guide:
+                    pen = QPen(QColor(255, 255, 255, 190), 1.0, Qt.DashLine)
+                    painter.setPen(pen)
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawRect(QRectF(self.pixel_rect).adjusted(0.5, 0.5, -0.5, -0.5))
+
+        elif self.kind == "text":
+            if self.text:
+                font_px = int(14 + self.width * 2.2)
+                font = QFont("Sans Serif")
+                font.setPixelSize(font_px)
+                font.setBold(True)
+                painter.setFont(font)
+                fm = QFontMetrics(font)
+                lines = self.text.split("\n")
+                y = self.start.y() + fm.ascent()
+                x = self.start.x()
+                for line in lines:
+                    painter.setPen(QColor(0, 0, 0, 150))
+                    for ddx, ddy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        painter.drawText(QPointF(x + ddx, y + ddy), line)
+                    painter.setPen(self.color)
+                    painter.drawText(QPointF(x, y), line)
+                    y += fm.lineSpacing()
+
+        painter.restore()
+
+
+def draw_vector_icon(painter: QPainter, icon_id: str, cx: float, cy: float, color: QColor) -> None:
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    pen = QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+
+    if icon_id == "pen":
+        poly = QPolygonF([
+            QPointF(cx - 6, cy + 6),
+            QPointF(cx - 2, cy + 5),
+            QPointF(cx + 6, cy - 3),
+            QPointF(cx + 3, cy - 6),
+            QPointF(cx - 5, cy + 2),
+        ])
+        painter.drawPolygon(poly)
+    elif icon_id == "line":
+        painter.drawLine(QPointF(cx - 6, cy + 6), QPointF(cx + 6, cy - 6))
+    elif icon_id == "arrow":
+        painter.drawLine(QPointF(cx - 6, cy + 6), QPointF(cx + 5, cy - 5))
+        painter.drawLine(QPointF(cx + 5, cy - 5), QPointF(cx - 1, cy - 5))
+        painter.drawLine(QPointF(cx + 5, cy - 5), QPointF(cx + 5, cy + 1))
+    elif icon_id == "rect":
+        painter.drawRect(QRectF(cx - 6, cy - 5, 12, 10))
+    elif icon_id == "highlight":
+        hc = QColor(color)
+        hc.setAlpha(180)
+        painter.setPen(QPen(hc, 4.2, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(cx - 6, cy + 4), QPointF(cx + 6, cy - 4))
+        painter.setPen(QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(cx - 6, cy + 7), QPointF(cx + 6, cy + 7))
+    elif icon_id == "text":
+        painter.drawLine(QPointF(cx - 6, cy - 5), QPointF(cx + 6, cy - 5))
+        painter.drawLine(QPointF(cx, cy - 5), QPointF(cx, cy + 6))
+        painter.drawLine(QPointF(cx - 3, cy + 6), QPointF(cx + 3, cy + 6))
+    elif icon_id == "blur":
+        sq = 3.5
+        painter.setPen(Qt.NoPen)
+        for r in range(3):
+            for c in range(3):
+                col = QColor(color)
+                if (r + c) % 2 != 0:
+                    col.setAlpha(90)
+                painter.setBrush(col)
+                painter.drawRect(QRectF(cx - 5.5 + c * sq, cy - 5.5 + r * sq, sq, sq))
+    elif icon_id == "undo":
+        path = QPainterPath()
+        rect = QRectF(cx - 4.5, cy - 4.5, 11, 11)
+        path.arcMoveTo(rect, 155)
+        path.arcTo(rect, 155, -245)
+        painter.drawPath(path)
+        painter.drawLine(QPointF(cx - 5, cy - 1), QPointF(cx - 5, cy - 5))
+        painter.drawLine(QPointF(cx - 5, cy - 1), QPointF(cx - 1, cy - 1))
+    elif icon_id == "upload":
+        painter.drawLine(QPointF(cx, cy + 3), QPointF(cx, cy - 6))
+        painter.drawLine(QPointF(cx - 4, cy - 2), QPointF(cx, cy - 6))
+        painter.drawLine(QPointF(cx, cy - 6), QPointF(cx + 4, cy - 2))
+        painter.drawLine(QPointF(cx - 6, cy + 3), QPointF(cx - 6, cy + 6))
+        painter.drawLine(QPointF(cx - 6, cy + 6), QPointF(cx + 6, cy + 6))
+        painter.drawLine(QPointF(cx + 6, cy + 6), QPointF(cx + 6, cy + 3))
+    elif icon_id == "pin":
+        poly = QPolygonF([
+            QPointF(cx - 4, cy - 5),
+            QPointF(cx + 4, cy - 5),
+            QPointF(cx + 3, cy + 1),
+            QPointF(cx + 6, cy + 2),
+            QPointF(cx - 6, cy + 2),
+            QPointF(cx - 3, cy + 1),
+        ])
+        painter.drawPolygon(poly)
+        painter.drawLine(QPointF(cx, cy + 2), QPointF(cx, cy + 7))
+    elif icon_id == "save":
+        painter.drawRect(QRectF(cx - 6, cy - 6, 12, 12))
+        painter.drawRect(QRectF(cx - 3, cy - 6, 6, 4))
+        painter.drawRect(QRectF(cx - 3.5, cy + 1, 7, 5))
+    elif icon_id == "save_as":
+        painter.drawRect(QRectF(cx - 6, cy - 5, 10, 11))
+        painter.drawLine(QPointF(cx + 2, cy - 7), QPointF(cx + 6, cy - 3))
+        painter.drawLine(QPointF(cx + 6, cy - 3), QPointF(cx + 2, cy + 1))
+    elif icon_id == "copy":
+        painter.drawRect(QRectF(cx - 5, cy - 3, 8, 9))
+        painter.drawLine(QPointF(cx - 2, cy - 3), QPointF(cx - 2, cy - 6))
+        painter.drawLine(QPointF(cx - 2, cy - 6), QPointF(cx + 6, cy - 6))
+        painter.drawLine(QPointF(cx + 6, cy - 6), QPointF(cx + 6, cy + 3))
+        painter.drawLine(QPointF(cx + 6, cy + 3), QPointF(cx + 3, cy + 3))
+    elif icon_id == "close":
+        painter.setPen(QPen(QColor(244, 88, 88), 2.0, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(cx - 5, cy - 5), QPointF(cx + 5, cy + 5))
+        painter.drawLine(QPointF(cx + 5, cy - 5), QPointF(cx - 5, cy + 5))
+
+    painter.restore()
+
+
+class InlineTextEditor(QPlainTextEdit):
+    def __init__(self, parent: "MausShotOverlay", pos: QPointF, color: QColor, width: float):
+        super().__init__(parent)
+        self.overlay = parent
+        self.origin_pos = QPointF(pos)
+        self.font_px = int(14 + width * 2.2)
+        font = QFont("Sans Serif")
+        font.setPixelSize(self.font_px)
+        font.setBold(True)
+        self.setFont(font)
+        self.setStyleSheet(
+            f"QPlainTextEdit {{ background: rgba(18, 18, 26, 175); color: {color.name()}; "
+            f"border: 1.5px solid #a855f7; border-radius: 4px; padding: 3px; }}"
+        )
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.move(int(pos.x() - 4), int(pos.y() - 4))
+        self.resize(180, self.font_px + 18)
+        self.textChanged.connect(self.adjust_size)
+
+    def adjust_size(self) -> None:
+        fm = QFontMetrics(self.font())
+        lines = self.toPlainText().split("\n")
+        max_w = max([fm.horizontalAdvance(l) for l in lines] + [120]) + 28
+        h = max(1, len(lines)) * fm.lineSpacing() + 18
+        self.resize(min(600, max_w), min(400, h))
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape:
+            self.overlay.cancel_inline_text()
+            return
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
+            self.overlay.commit_inline_text()
+            return
+        super().keyPressEvent(event)
+
+
+class MausShotOverlay(QWidget):
+    def __init__(self, full_pixmap: QPixmap, vgeom: QRect, monitors: list[QRect]):
+        super().__init__()
+        self.full_pixmap = full_pixmap
+        self.vgeom = vgeom
+        self.monitors = monitors  # Relative to overlay (0, 0)
+        self.total_w = vgeom.width()
+        self.total_h = vgeom.height()
+
+        self.sel: QRectF | None = None
+        self.has_selection = False
+        self.drag_mode: str | None = None
+        self.drag_anchor = QPointF()
+        self.drag_orig_sel = QRectF()
+
+        self.active_tool: str | None = None
+        self.current_color = QColor(COLORS[0][1])
+        self.current_size_idx = 1
+        self.show_palette = False
+
+        self.annotations: list[Annotation] = []
+        self.active_annotation: Annotation | None = None
+        self.text_editor: InlineTextEditor | None = None
+
+        self.mouse_pos = QPointF(self.mapFromGlobal(QGuiApplication.primaryScreen().availableGeometry().center()))
+        from PyQt5.QtGui import QCursor
+        gp = QCursor.pos()
+        self.mouse_pos = QPointF(gp.x() - vgeom.x(), gp.y() - vgeom.y())
+
+        self.hover_btn: dict | None = None
+        self.toolbar_buttons: list[dict] = []
+        self.palette_items: list[dict] = []
+        self.palette_rect: QRectF | None = None
+
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint
+        )
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setMouseTracking(True)
+        self.setGeometry(vgeom)
+        self.setCursor(Qt.CrossCursor)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.activateWindow()
+        self.raise_()
+        self.setFocus()
+        self.grabKeyboard()
+
+    def close_app(self) -> None:
+        self.releaseKeyboard()
+        QApplication.quit()
+
+    def monitor_for_point(self, pt: QPointF) -> QRect:
+        for m in self.monitors:
+            if m.contains(int(pt.x()), int(pt.y())):
+                return m
+        return self.monitors[0] if self.monitors else QRect(0, 0, self.total_w, self.total_h)
+
+    def normalized_sel_rect(self) -> QRect | None:
+        if not self.sel:
+            return None
+        r = self.sel.normalized().toRect().intersected(QRect(0, 0, self.total_w, self.total_h))
+        if r.width() < 2 or r.height() < 2:
+            return None
+        return r
+
+    def handle_points(self, r: QRectF) -> dict[str, QPointF]:
+        cx, cy = r.center().x(), r.center().y()
+        return {
+            "nw": r.topLeft(),
+            "n": QPointF(cx, r.top()),
+            "ne": r.topRight(),
+            "e": QPointF(r.right(), cy),
+            "se": r.bottomRight(),
+            "s": QPointF(cx, r.bottom()),
+            "sw": r.bottomLeft(),
+            "w": QPointF(r.left(), cy),
+        }
+
+    def hit_handle(self, pt: QPointF) -> str | None:
+        if not self.sel or not self.has_selection:
+            return None
+        for name, hp in self.handle_points(self.sel).items():
+            if abs(pt.x() - hp.x()) <= 7 and abs(pt.y() - hp.y()) <= 7:
+                return name
+        return None
+
+    def compute_toolbars(self) -> tuple[QRectF | None, QRectF | None]:
+        self.toolbar_buttons = []
+        self.palette_items = []
+        if not self.sel or not self.has_selection:
+            return None, None
+        sx, sy, sw, sh = self.sel.x(), self.sel.y(), self.sel.width(), self.sel.height()
+        if sw < 6 or sh < 6:
+            return None, None
+
+        mon = self.monitor_for_point(QPointF(sx + sw, sy + sh))
+        mx, my, mw, mh = mon.x(), mon.y(), mon.width(), mon.height()
+
+        v_tools = [
+            ("pen", "pen", "Bút vẽ tự do (1)"),
+            ("line", "line", "Đường thẳng (2)"),
+            ("arrow", "arrow", "Mũi tên (3)"),
+            ("rect", "rect", "Khung chữ nhật (4)"),
+            ("highlight", "highlight", "Bút dạ quang (5)"),
+            ("text", "text", "Chèn chữ (6)"),
+            ("blur", "blur", "Làm mờ / Che thông tin (7)"),
+            ("color", "color", "Chọn màu & nét"),
+            ("undo", "undo", "Hoàn tác (Ctrl+Z)"),
+        ]
+        h_actions = [
+            ("upload", "upload", "Upload & copy link (Ctrl+U)"),
+            ("pin", "pin", "Ghim ảnh lên màn hình (Ctrl+P)"),
+            ("save_as", "save_as", "Lưu thành... (Ctrl+Shift+S)"),
+            ("save", "save", "Lưu nhanh (Ctrl+S)"),
+            ("copy", "copy", "Copy vào Clipboard (Ctrl+C / Enter)"),
+            ("close", "close", "Hủy (Esc)"),
+        ]
+
+        vw = BTN_SIZE + TB_PAD * 2
+        vh = len(v_tools) * BTN_SIZE + (len(v_tools) - 1) * TB_GAP + TB_PAD * 2
+        hw = len(h_actions) * BTN_SIZE + (len(h_actions) - 1) * TB_GAP + TB_PAD * 2
+        hh = BTN_SIZE + TB_PAD * 2
+
+        vx = sx + sw + 8
+        if vx + vw > mx + mw - 6:
+            vx = sx - vw - 8
+        if vx < mx + 6:
+            vx = clamp(sx + sw - vw - 6, mx + 6, mx + mw - vw - 6)
+        vy = clamp(sy + sh - vh, my + 6, my + mh - vh - hh - 16)
+
+        hx = clamp(sx + sw - hw, mx + 6, mx + mw - hw - 6)
+        hy = sy + sh + 8
+        if hy + hh > my + mh - 6:
+            hy = sy - hh - 8
+        if hy < my + 6:
+            hy = clamp(sy + sh - hh - 6, my + 6, my + mh - hh - 6)
+
+        for i, (tid, icon, tip) in enumerate(v_tools):
+            self.toolbar_buttons.append({
+                "id": tid,
+                "icon": icon,
+                "tip": tip,
+                "rect": QRectF(vx + TB_PAD, vy + TB_PAD + i * (BTN_SIZE + TB_GAP), BTN_SIZE, BTN_SIZE),
+            })
+
+        for i, (tid, icon, tip) in enumerate(h_actions):
+            self.toolbar_buttons.append({
+                "id": tid,
+                "icon": icon,
+                "tip": tip,
+                "rect": QRectF(hx + TB_PAD + i * (BTN_SIZE + TB_GAP), hy + TB_PAD, BTN_SIZE, BTN_SIZE),
+            })
+
+        if self.show_palette:
+            cbtn = next(b for b in self.toolbar_buttons if b["id"] == "color")
+            cols, rows, cell, gap = 3, 3, 24, 5
+            pw = cols * cell + (cols - 1) * gap + 16
+            ph = rows * cell + (rows - 1) * gap + 44
+            px = vx - pw - 8 if vx - pw - 8 >= mx + 6 else vx + vw + 8
+            py = clamp(cbtn["rect"].y() - 20, my + 6, my + mh - ph - 6)
+            self.palette_rect = QRectF(px, py, pw, ph)
+            for idx, (cname, col) in enumerate(COLORS):
+                r_i, c_i = divmod(idx, cols)
+                self.palette_items.append({
+                    "kind": "color",
+                    "value": col,
+                    "name": cname,
+                    "rect": QRectF(px + 8 + c_i * (cell + gap), py + 8 + r_i * (cell + gap), cell, cell),
+                })
+            size_y = py + 8 + rows * (cell + gap) + 6
+            for idx, sw_val in enumerate(STROKE_SIZES):
+                self.palette_items.append({
+                    "kind": "size",
+                    "value": idx,
+                    "stroke": sw_val,
+                    "rect": QRectF(px + 8 + idx * (cell + gap), size_y, cell, cell),
+                })
+        else:
+            self.palette_rect = None
+
+        return QRectF(vx, vy, vw, vh), QRectF(hx, hy, hw, hh)
+
+    def hit_button(self, pt: QPointF) -> dict | None:
+        for b in self.toolbar_buttons:
+            if b["rect"].contains(pt):
+                return b
+        return None
+
+    def hit_palette(self, pt: QPointF) -> dict | None:
+        if not self.show_palette:
+            return None
+        for item in self.palette_items:
+            if item["rect"].contains(pt):
+                return item
+        return None
+
+    def update_cursor(self) -> None:
+        pt = self.mouse_pos
+        if self.hover_btn or self.hit_palette(pt):
+            self.setCursor(Qt.PointingHandCursor)
+        elif self.has_selection and self.sel:
+            h = self.hit_handle(pt)
+            if h in ("nw", "se"):
+                self.setCursor(Qt.SizeFDiagCursor)
+            elif h in ("ne", "sw"):
+                self.setCursor(Qt.SizeBDiagCursor)
+            elif h in ("n", "s"):
+                self.setCursor(Qt.SizeVerCursor)
+            elif h in ("e", "w"):
+                self.setCursor(Qt.SizeHorCursor)
+            elif self.sel.contains(pt):
+                if self.active_tool is None:
+                    self.setCursor(Qt.SizeAllCursor)
+                elif self.active_tool == "text":
+                    self.setCursor(Qt.IBeamCursor)
+                else:
+                    self.setCursor(Qt.CrossCursor)
+            else:
+                self.setCursor(Qt.CrossCursor)
+        else:
+            self.setCursor(Qt.CrossCursor)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self.full_pixmap)
+
+        if self.sel:
+            s = self.sel
+            # Dim outside selection using even-odd path
+            dim_path = QPainterPath()
+            dim_path.setFillRule(Qt.OddEvenFill)
+            dim_path.addRect(0, 0, self.total_w, self.total_h)
+            dim_path.addRect(s)
+            painter.fillPath(dim_path, QColor(0, 0, 0, 125))
+
+            # Draw annotations clipped inside selection
+            painter.save()
+            painter.setClipRect(s)
+            for ann in self.annotations:
+                ann.draw(painter)
+            if self.active_annotation is not None:
+                self.active_annotation.draw(painter, show_blur_guide=True)
+            painter.restore()
+
+            # Selection border
+            painter.setPen(QPen(QColor(255, 255, 255, 240), 1.2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(s.adjusted(0.5, 0.5, -0.5, -0.5))
+
+            dash_pen = QPen(QColor(168, 85, 247, 245), 1.2, Qt.DashLine)
+            painter.setPen(dash_pen)
+            painter.drawRect(s.adjusted(0.5, 0.5, -0.5, -0.5))
+
+            # Dimension badge
+            if s.width() > 4 and s.height() > 4:
+                dim_text = f"{int(round(s.width()))} × {int(round(s.height()))}"
+                font = QFont("Sans Serif", 9, QFont.Bold)
+                painter.setFont(font)
+                fm = QFontMetrics(font)
+                bw = fm.horizontalAdvance(dim_text) + 14
+                bh = fm.height() + 8
+                mon = self.monitor_for_point(s.topLeft())
+                bx = clamp(s.x(), mon.x() + 4, mon.x() + mon.width() - bw - 4)
+                by = s.y() - bh - 6
+                if by < mon.y() + 4:
+                    by = s.y() + 6
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(22, 22, 28, 225))
+                painter.drawRoundedRect(QRectF(bx, by, bw, bh), 5, 5)
+                painter.setPen(QColor(246, 246, 250))
+                painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, dim_text)
+
+            # Resize handles
+            if self.has_selection and s.width() >= 10 and s.height() >= 10:
+                painter.setRenderHint(QPainter.Antialiasing, False)
+                for hp in self.handle_points(s).values():
+                    hr = QRectF(hp.x() - 4, hp.y() - 4, 8, 8)
+                    painter.fillRect(hr, QColor(255, 255, 255))
+                    painter.setPen(QPen(QColor(147, 51, 234), 1.4))
+                    painter.drawRect(hr)
+
+            # Toolbars
+            if self.has_selection:
+                v_rect, h_rect = self.compute_toolbars()
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                for tr in (v_rect, h_rect):
+                    if tr:
+                        painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+                        painter.setBrush(QColor(28, 28, 36, 240))
+                        painter.drawRoundedRect(tr, 8, 8)
+
+                for b in self.toolbar_buttons:
+                    br = b["rect"]
+                    is_active = b["id"] == self.active_tool or (b["id"] == "color" and self.show_palette)
+                    is_hover = self.hover_btn and self.hover_btn["id"] == b["id"]
+                    if is_active:
+                        painter.setPen(Qt.NoPen)
+                        painter.setBrush(QColor(147, 51, 234, 242))
+                        painter.drawRoundedRect(br, 6, 6)
+                    elif is_hover:
+                        painter.setPen(Qt.NoPen)
+                        painter.setBrush(QColor(255, 255, 255, 35))
+                        painter.drawRoundedRect(br, 6, 6)
+
+                    if b["id"] == "color":
+                        painter.setPen(QPen(QColor(255, 255, 255), 1.6))
+                        painter.setBrush(self.current_color)
+                        painter.drawEllipse(br.center(), 8.5, 8.5)
+                    else:
+                        ic = QColor(248, 248, 252)
+                        if b["id"] == "undo" and not self.annotations:
+                            ic = QColor(115, 115, 130)
+                        draw_vector_icon(painter, b["icon"], br.center().x(), br.center().y(), ic)
+
+                # Palette popup
+                if self.show_palette and self.palette_rect:
+                    painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+                    painter.setBrush(QColor(28, 28, 36, 246))
+                    painter.drawRoundedRect(self.palette_rect, 8, 8)
+                    for item in self.palette_items:
+                        ir = item["rect"]
+                        if item["kind"] == "color":
+                            painter.setPen(Qt.NoPen)
+                            painter.setBrush(item["value"])
+                            painter.drawEllipse(ir.center(), 9.0, 9.0)
+                            if item["value"] == self.current_color:
+                                painter.setPen(QPen(QColor(255, 255, 255), 2.2))
+                                painter.setBrush(Qt.NoBrush)
+                                painter.drawEllipse(ir.center(), 11.2, 11.2)
+                        else:
+                            if item["value"] == self.current_size_idx:
+                                painter.setPen(Qt.NoPen)
+                                painter.setBrush(QColor(147, 51, 234, 220))
+                                painter.drawRoundedRect(ir, 5, 5)
+                            painter.setPen(Qt.NoPen)
+                            painter.setBrush(QColor(244, 244, 250))
+                            rad = item["stroke"] * 0.9 + 1.0
+                            painter.drawEllipse(ir.center(), rad, rad)
+
+                # Tooltip
+                if self.hover_btn:
+                    br = self.hover_btn["rect"]
+                    tip = self.hover_btn["tip"]
+                    font = QFont("Sans Serif", 9)
+                    painter.setFont(font)
+                    fm = QFontMetrics(font)
+                    tw = fm.horizontalAdvance(tip) + 14
+                    th = fm.height() + 8
+                    tmon = self.monitor_for_point(br.center())
+                    tx = clamp(br.center().x() - tw / 2.0, tmon.x() + 4, tmon.x() + tmon.width() - tw - 4)
+                    ty = br.y() - th - 8
+                    if ty < tmon.y() + 4:
+                        ty = br.bottom() + 8
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QColor(15, 15, 20, 242))
+                    painter.drawRoundedRect(QRectF(tx, ty, tw, th), 5, 5)
+                    painter.setPen(QColor(246, 246, 250))
+                    painter.drawText(QRectF(tx, ty, tw, th), Qt.AlignCenter, tip)
+        else:
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 115))
+            mon = self.monitor_for_point(self.mouse_pos)
+            hint = "Kéo để chọn vùng  ·  Ctrl+A chọn màn hình  ·  Esc hủy"
+            font = QFont("Sans Serif", 10)
+            painter.setFont(font)
+            fm = QFontMetrics(font)
+            bw = fm.horizontalAdvance(hint) + 20
+            bh = fm.height() + 12
+            bx = clamp(self.mouse_pos.x() + 16, mon.x() + 8, mon.x() + mon.width() - bw - 8)
+            by = clamp(self.mouse_pos.y() + 20, mon.y() + 8, mon.y() + mon.height() - bh - 8)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(24, 24, 32, 228))
+            painter.drawRoundedRect(QRectF(bx, by, bw, bh), 6, 6)
+            painter.setPen(QColor(245, 245, 250))
+            painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, hint)
+
+    def start_inline_text(self, pos: QPointF) -> None:
+        self.commit_inline_text()
+        self.releaseKeyboard()
+        ed = InlineTextEditor(self, pos, self.current_color, STROKE_SIZES[self.current_size_idx])
+        ed.show()
+        ed.setFocus()
+        self.text_editor = ed
+
+    def commit_inline_text(self) -> None:
+        if self.text_editor is not None:
+            txt = self.text_editor.toPlainText().rstrip("\n")
+            if txt.strip():
+                ann = Annotation("text", self.current_color, STROKE_SIZES[self.current_size_idx])
+                ann.start = self.text_editor.origin_pos
+                ann.text = txt
+                self.annotations.append(ann)
+            self.text_editor.deleteLater()
+            self.text_editor = None
+            self.setFocus()
+            self.grabKeyboard()
+            self.update()
+
+    def cancel_inline_text(self) -> None:
+        if self.text_editor is not None:
+            self.text_editor.deleteLater()
+            self.text_editor = None
+            self.setFocus()
+            self.grabKeyboard()
+            self.update()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.has_selection and self.sel:
+            pt = QPointF(event.pos())
+            if self.active_tool is None and self.sel.contains(pt) and not self.hit_button(pt):
+                self.action_copy()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.RightButton:
+            if self.text_editor is not None:
+                self.cancel_inline_text()
+            else:
+                self.close_app()
+            return
+
+        if event.button() != Qt.LeftButton:
+            return
+
+        pt = QPointF(event.pos())
+
+        if self.show_palette:
+            pitem = self.hit_palette(pt)
+            if pitem:
+                if pitem["kind"] == "color":
+                    self.current_color = QColor(pitem["value"])
+                    if self.text_editor is not None:
+                        self.text_editor.setStyleSheet(
+                            f"QPlainTextEdit {{ background: rgba(18, 18, 26, 175); color: {self.current_color.name()}; "
+                            f"border: 1.5px solid #a855f7; border-radius: 4px; padding: 3px; }}"
+                        )
+                else:
+                    self.current_size_idx = pitem["value"]
+                self.update()
+                return
+
+        btn = self.hit_button(pt)
+        if btn:
+            self.handle_toolbar_click(btn["id"])
+            return
+
+        if self.show_palette:
+            self.show_palette = False
+            self.update()
+
+        if not self.has_selection:
+            self.drag_mode = "creating"
+            self.drag_anchor = pt
+            self.sel = QRectF(pt, pt)
+            self.update()
+            return
+
+        handle = self.hit_handle(pt)
+        if handle and self.sel:
+            self.commit_inline_text()
+            self.drag_mode = f"resize_{handle}"
+            self.drag_anchor = pt
+            self.drag_orig_sel = QRectF(self.sel)
+            return
+
+        if self.sel and self.sel.contains(pt):
+            if self.active_tool == "text":
+                self.start_inline_text(pt)
+                return
+            if self.active_tool is not None:
+                self.commit_inline_text()
+                self.drag_mode = "draw"
+                ann = Annotation(self.active_tool, self.current_color, STROKE_SIZES[self.current_size_idx])
+                ann.start = pt
+                ann.end = pt
+                ann.points = [pt]
+                self.active_annotation = ann
+                self.update()
+                return
+            self.drag_mode = "moving"
+            self.drag_anchor = pt
+            self.drag_orig_sel = QRectF(self.sel)
+            return
+
+        if not self.annotations and self.active_tool is None:
+            self.has_selection = False
+            self.drag_mode = "creating"
+            self.drag_anchor = pt
+            self.sel = QRectF(pt, pt)
+            self.update()
+        else:
+            self.commit_inline_text()
+
+    def mouseMoveEvent(self, event) -> None:
+        pt = QPointF(event.pos())
+        self.mouse_pos = pt
+
+        if self.drag_mode == "creating":
+            self.sel = QRectF(self.drag_anchor, pt).normalized()
+            self.update()
+            return
+
+        if self.drag_mode == "moving":
+            dx = pt.x() - self.drag_anchor.x()
+            dy = pt.y() - self.drag_anchor.y()
+            ow, oh = self.drag_orig_sel.width(), self.drag_orig_sel.height()
+            nx = clamp(self.drag_orig_sel.x() + dx, 0, self.total_w - ow)
+            ny = clamp(self.drag_orig_sel.y() + dy, 0, self.total_h - oh)
+            self.sel = QRectF(nx, ny, ow, oh)
+            self.update()
+            return
+
+        if self.drag_mode and self.drag_mode.startswith("resize_"):
+            h = self.drag_mode.split("_", 1)[1]
+            r = QRectF(self.drag_orig_sel)
+            x1, y1, x2, y2 = r.left(), r.top(), r.right(), r.bottom()
+            if "w" in h:
+                x1 = clamp(pt.x(), 0, x2 - 6)
+            if "e" in h:
+                x2 = clamp(pt.x(), x1 + 6, self.total_w)
+            if "n" in h:
+                y1 = clamp(pt.y(), 0, y2 - 6)
+            if "s" in h:
+                y2 = clamp(pt.y(), y1 + 6, self.total_h)
+            self.sel = QRectF(QPointF(x1, y1), QPointF(x2, y2))
+            self.update()
+            return
+
+        if self.drag_mode == "draw" and self.active_annotation is not None:
+            ann = self.active_annotation
+            if ann.kind in ("pen", "highlight"):
+                last = ann.points[-1]
+                if math.hypot(pt.x() - last.x(), pt.y() - last.y()) >= 2.0:
+                    ann.points.append(pt)
+            elif ann.kind == "blur":
+                ann.end = pt
+                brect = QRectF(ann.start, pt).normalized().toRect()
+                ann.pixel_rect = brect
+                ann.pixel_pixmap = make_pixelated_pixmap(self.full_pixmap, brect)
+            else:
+                ann.end = pt
+            self.update()
+            return
+
+        old_hover = self.hover_btn
+        self.hover_btn = self.hit_button(pt) if self.has_selection else None
+        self.update_cursor()
+        if (old_hover is None) != (self.hover_btn is None) or (
+            old_hover and self.hover_btn and old_hover["id"] != self.hover_btn["id"]
+        ) or not self.has_selection:
+            self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != Qt.LeftButton:
+            return
+        if self.drag_mode == "creating":
+            if self.sel and self.sel.width() >= 6 and self.sel.height() >= 6:
+                self.has_selection = True
+            else:
+                self.sel = None
+                self.has_selection = False
+        elif self.drag_mode == "draw" and self.active_annotation is not None:
+            ann = self.active_annotation
+            valid = True
+            if ann.kind in ("line", "arrow", "rect", "blur"):
+                if math.hypot(ann.end.x() - ann.start.x(), ann.end.y() - ann.start.y()) < 3:
+                    valid = False
+            if valid:
+                self.annotations.append(ann)
+            self.active_annotation = None
+        self.drag_mode = None
+        self.update_cursor()
+        self.update()
+
+    def handle_toolbar_click(self, tid: str) -> None:
+        if tid in ("pen", "line", "arrow", "rect", "highlight", "text", "blur"):
+            self.commit_inline_text()
+            self.active_tool = None if self.active_tool == tid else tid
+            self.show_palette = False
+            self.update_cursor()
+            self.update()
+        elif tid == "color":
+            self.show_palette = not self.show_palette
+            self.update()
+        elif tid == "undo":
+            self.action_undo()
+        elif tid == "upload":
+            self.action_upload()
+        elif tid == "pin":
+            self.action_pin()
+        elif tid == "save_as":
+            self.action_save_as()
+        elif tid == "save":
+            self.action_save()
+        elif tid == "copy":
+            self.action_copy()
+        elif tid == "close":
+            self.close_app()
+
+    def action_undo(self) -> None:
+        if self.text_editor is not None:
+            self.cancel_inline_text()
+        elif self.annotations:
+            self.annotations.pop()
+            self.update()
+
+    def keyPressEvent(self, event) -> None:
+        mods = event.modifiers()
+        ctrl = bool(mods & Qt.ControlModifier)
+        shift = bool(mods & Qt.ShiftModifier)
+        key = event.key()
+
+        if key == Qt.Key_Escape:
+            if self.text_editor is not None:
+                self.cancel_inline_text()
+            elif self.show_palette:
+                self.show_palette = False
+                self.update()
+            else:
+                self.close_app()
+            return
+
+        if ctrl and key == Qt.Key_A:
+            mon = self.monitor_for_point(self.mouse_pos)
+            self.sel = QRectF(mon)
+            self.has_selection = True
+            self.update()
+            return
+
+        if ctrl and key == Qt.Key_Z:
+            self.action_undo()
+            return
+
+        if ctrl and key == Qt.Key_C:
+            self.action_copy()
+            return
+
+        if ctrl and key == Qt.Key_S:
+            if shift:
+                self.action_save_as()
+            else:
+                self.action_save()
+            return
+
+        if ctrl and key == Qt.Key_P:
+            self.action_pin()
+            return
+
+        if ctrl and key == Qt.Key_U:
+            self.action_upload()
+            return
+
+        if key in (Qt.Key_Return, Qt.Key_Enter) and self.has_selection and self.text_editor is None:
+            self.action_copy()
+            return
+
+        if not ctrl and self.has_selection and self.text_editor is None:
+            num_map = {
+                Qt.Key_1: "pen",
+                Qt.Key_2: "line",
+                Qt.Key_3: "arrow",
+                Qt.Key_4: "rect",
+                Qt.Key_5: "highlight",
+                Qt.Key_6: "text",
+                Qt.Key_7: "blur",
+            }
+            if key in num_map:
+                self.handle_toolbar_click(num_map[key])
+
+    def render_cropped_pixmap(self) -> QPixmap | None:
+        self.commit_inline_text()
+        rect = self.normalized_sel_rect()
+        if not rect:
+            return None
+        cropped = self.full_pixmap.copy(rect)
+        painter = QPainter(cropped)
+        offset = QPointF(rect.topLeft())
+        for ann in self.annotations:
+            ann.draw(painter, offset=offset)
+        painter.end()
+        return cropped
+
+    def hide_overlay(self) -> None:
+        self.releaseKeyboard()
+        self.hide()
+        QApplication.processEvents()
+
+    def action_copy(self) -> None:
+        pm = self.render_cropped_pixmap()
+        if not pm:
+            return
+        fd, tmp_path = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
+        os.close(fd)
+        pm.save(tmp_path, "PNG")
+        self.hide_overlay()
+        spawn_detached([sys.executable, os.path.abspath(__file__), "--serve-clipboard", tmp_path])
+        notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
+        QApplication.quit()
+
+    def action_save(self) -> None:
+        pm = self.render_cropped_pixmap()
+        if not pm:
+            return
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        out_path = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
+        pm.save(out_path, "PNG")
+        self.hide_overlay()
+        notify(APP_NAME, f"Đã lưu ảnh: {out_path}")
+        QApplication.quit()
+
+    def action_save_as(self) -> None:
+        pm = self.render_cropped_pixmap()
+        if not pm:
+            return
+        self.hide_overlay()
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        default_path = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
+        chosen, _ = QFileDialog.getSaveFileName(
+            None,
+            "Lưu ảnh chụp màn hình",
+            default_path,
+            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)",
+        )
+        if chosen:
+            fmt = "JPEG" if chosen.lower().endswith((".jpg", ".jpeg")) else "PNG"
+            pm.save(chosen, fmt)
+            notify(APP_NAME, f"Đã lưu ảnh: {chosen}")
+        QApplication.quit()
+
+    def action_pin(self) -> None:
+        pm = self.render_cropped_pixmap()
+        if not pm:
+            return
+        fd, tmp_path = tempfile.mkstemp(prefix="mausshot_pin_", suffix=".png")
+        os.close(fd)
+        pm.save(tmp_path, "PNG")
+        self.hide_overlay()
+        spawn_detached([sys.executable, os.path.abspath(__file__), "--pin", tmp_path])
+        QApplication.quit()
+
+    def action_upload(self) -> None:
+        pm = self.render_cropped_pixmap()
+        if not pm:
+            return
+        fd, tmp_path = tempfile.mkstemp(prefix="mausshot_up_", suffix=".png")
+        os.close(fd)
+        pm.save(tmp_path, "PNG")
+        self.hide_overlay()
+        spawn_detached([sys.executable, os.path.abspath(__file__), "--upload", tmp_path])
+        QApplication.quit()
+
+
+def run_clipboard_server(png_path: str) -> None:
+    if not os.path.exists(png_path):
+        return
+    app = QApplication(sys.argv)
+    pm = QPixmap(png_path)
+    cb = app.clipboard()
+    cb.setPixmap(pm)
+
+    state = {"seen_first": False}
+
+    def on_data_changed() -> None:
+        if not state["seen_first"]:
+            state["seen_first"] = True
+            return
+        try:
+            os.remove(png_path)
+        except OSError:
+            pass
+        app.quit()
+
+    cb.dataChanged.connect(on_data_changed)
+    QTimer.singleShot(1800 * 1000, app.quit)
+    app.exec_()
+
+
+def run_text_clipboard_server(text: str) -> None:
+    app = QApplication(sys.argv)
+    cb = app.clipboard()
+    cb.setText(text)
+    state = {"seen_first": False}
+
+    def on_data_changed() -> None:
+        if not state["seen_first"]:
+            state["seen_first"] = True
+            return
+        app.quit()
+
+    cb.dataChanged.connect(on_data_changed)
+    QTimer.singleShot(1800 * 1000, app.quit)
+    app.exec_()
+
+
+def run_upload(png_path: str) -> None:
+    notify(APP_NAME, "Đang upload ảnh...")
+    url = ""
+    try:
+        res = subprocess.run(
+            [
+                "curl",
+                "-fsSL",
+                "--max-time",
+                "20",
+                "-F",
+                "reqtype=fileupload",
+                "-F",
+                f"fileToUpload=@{png_path}",
+                "https://catbox.moe/user/api.php",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        url = res.stdout.strip()
+    except Exception as e:
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        fallback = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
+        try:
+            os.replace(png_path, fallback)
+        except OSError:
+            pass
+        notify(APP_NAME, f"Upload thất bại ({e}). Đã lưu local: {fallback}")
+        return
+
+    try:
+        os.remove(png_path)
+    except OSError:
+        pass
+
+    if url.startswith("http"):
+        notify(APP_NAME, f"Upload xong & đã copy link: {url}")
+        run_text_clipboard_server(url)
+    else:
+        notify(APP_NAME, f"Upload lỗi phản hồi: {url[:80]}")
+
+
+class PinWindow(QLabel):
+    def __init__(self, pm: QPixmap):
+        super().__init__()
+        self.pm = pm
+        self.drag_offset = QPoint()
+        self.setPixmap(pm)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setStyleSheet("QLabel { border: 2px solid #9333ea; }")
+        self.resize(pm.size())
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+        elif event.button() == Qt.RightButton:
+            QApplication.quit()
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.LeftButton:
+            self.move(event.globalPos() - self.drag_offset)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        QApplication.quit()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape:
+            QApplication.quit()
+        elif (event.modifiers() & Qt.ControlModifier) and event.key() == Qt.Key_C:
+            fd, tmp = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
+            os.close(fd)
+            self.pm.save(tmp, "PNG")
+            spawn_detached([sys.executable, os.path.abspath(__file__), "--serve-clipboard", tmp])
+            notify(APP_NAME, "Đã copy ảnh ghim vào clipboard")
+
+
+def run_pin_window(png_path: str) -> None:
+    if not os.path.exists(png_path):
+        return
+    app = QApplication(sys.argv)
+    pm = QPixmap(png_path)
+    try:
+        os.remove(png_path)
+    except OSError:
+        pass
+    win = PinWindow(pm)
+    win.show()
+    app.exec_()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser.add_argument("--serve-clipboard", metavar="PNG", help="Internal clipboard server")
+    parser.add_argument("--pin", metavar="PNG", help="Show pinned floating screenshot")
+    parser.add_argument("--upload", metavar="PNG", help="Upload screenshot and copy link")
+    args = parser.parse_args()
+
+    if args.serve_clipboard:
+        run_clipboard_server(args.serve_clipboard)
+        return
+    if args.pin:
+        run_pin_window(args.pin)
+        return
+    if args.upload:
+        run_upload(args.upload)
+        return
+
+    lock_fp = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+
+    app = QApplication(sys.argv)
+    if os.path.exists(ICON_PATH):
+        app.setWindowIcon(QIcon(ICON_PATH))
+
+    primary = app.primaryScreen()
+    if primary is None:
+        notify(APP_NAME, "Không tìm thấy màn hình X11.")
+        sys.exit(1)
+
+    vgeom = primary.virtualGeometry()
+    full_pixmap = primary.grabWindow(0, vgeom.x(), vgeom.y(), vgeom.width(), vgeom.height())
+    if full_pixmap.isNull():
+        notify(APP_NAME, "Không chụp được màn hình.")
+        sys.exit(1)
+
+    monitors = [s.geometry().translated(-vgeom.topLeft()) for s in app.screens()]
+    overlay = MausShotOverlay(full_pixmap, vgeom, monitors)
+    overlay.show()
+    app.exec_()
+
+
+if __name__ == "__main__":
+    main()
