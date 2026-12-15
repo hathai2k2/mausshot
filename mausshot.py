@@ -2,10 +2,12 @@
 """MausShot - Lightweight Lightshot-style screenshot & annotation tool for Ubuntu."""
 
 import argparse
+import ctypes
 import datetime
 import fcntl
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,7 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QWidget,
 )
+from PyQt5.QtX11Extras import QX11Info
 
 APP_NAME = "MausShot"
 LOCK_PATH = "/tmp/mausshot.lock"
@@ -74,8 +77,106 @@ def spawn_detached(args: list[str]) -> None:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        close_fds=True,
         start_new_session=True,
     )
+
+
+def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
+    """Ask the X11 window manager to fullscreen across all monitors without grabbing input."""
+    try:
+        dpy = QX11Info.display()
+        if not dpy:
+            return
+        dpy_ptr = ctypes.c_void_p(int(dpy))
+        win_id = ctypes.c_ulong(int(widget.winId()))
+        root_id = ctypes.c_ulong(int(QX11Info.appRootWindow()))
+
+        xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        xlib.XInternAtom.restype = ctypes.c_ulong
+        xlib.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        xlib.XSendEvent.restype = ctypes.c_int
+        xlib.XFlush.argtypes = [ctypes.c_void_p]
+
+        class XClientMessageData(ctypes.Union):
+            _fields_ = [("l", ctypes.c_long * 5)]
+
+        class XClientMessageEvent(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int),
+                ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int),
+                ("data", XClientMessageData),
+            ]
+
+        def send_root_msg(atom_name: bytes, data_vals: list[int]) -> None:
+            atom = xlib.XInternAtom(dpy_ptr, atom_name, 0)
+            if not atom:
+                return
+            ev = XClientMessageEvent()
+            ev.type = 33  # ClientMessage
+            ev.display = dpy_ptr
+            ev.window = win_id
+            ev.message_type = atom
+            ev.format = 32
+            for idx in range(5):
+                ev.data.l[idx] = data_vals[idx] if idx < len(data_vals) else 0
+            # SubstructureRedirectMask | SubstructureNotifyMask = 0x180000
+            xlib.XSendEvent(dpy_ptr, root_id, 0, 0x180000, ctypes.byref(ev))
+
+        # Span _NET_WM_FULLSCREEN_MONITORS across all Xinerama monitors
+        try:
+            xin = ctypes.cdll.LoadLibrary("libXinerama.so.1")
+
+            class XineramaScreenInfo(ctypes.Structure):
+                _fields_ = [
+                    ("screen_number", ctypes.c_int),
+                    ("x_org", ctypes.c_short),
+                    ("y_org", ctypes.c_short),
+                    ("width", ctypes.c_short),
+                    ("height", ctypes.c_short),
+                ]
+
+            xin.XineramaQueryScreens.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            xin.XineramaQueryScreens.restype = ctypes.POINTER(XineramaScreenInfo)
+            xin.XFree.argtypes = [ctypes.c_void_p]
+            cnt = ctypes.c_int(0)
+            screens = xin.XineramaQueryScreens(dpy_ptr, ctypes.byref(cnt))
+            if screens and cnt.value > 1:
+                infos = [screens[i] for i in range(cnt.value)]
+                top_idx = min(range(len(infos)), key=lambda i: infos[i].y_org)
+                bot_idx = max(range(len(infos)), key=lambda i: infos[i].y_org + infos[i].height)
+                left_idx = min(range(len(infos)), key=lambda i: infos[i].x_org)
+                right_idx = max(range(len(infos)), key=lambda i: infos[i].x_org + infos[i].width)
+                send_root_msg(
+                    b"_NET_WM_FULLSCREEN_MONITORS",
+                    [top_idx, bot_idx, left_idx, right_idx, 1],
+                )
+            if screens:
+                xin.XFree(screens)
+        except Exception:
+            pass
+
+        fs_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_FULLSCREEN", 0)
+        above_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_ABOVE", 0)
+        skip_tb = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_SKIP_TASKBAR", 0)
+        skip_pg = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_SKIP_PAGER", 0)
+        send_root_msg(b"_NET_WM_STATE", [1, fs_atom, above_atom, 1, 0])
+        send_root_msg(b"_NET_WM_STATE", [1, skip_tb, skip_pg, 1, 0])
+        xlib.XFlush(dpy_ptr)
+    except Exception:
+        pass
 
 
 def clamp(val: float, lo: float, hi: float) -> float:
@@ -370,22 +471,32 @@ class MausShotOverlay(QWidget):
         self.palette_rect: QRectF | None = None
 
         self.setWindowFlags(
-            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WA_DeleteOnClose, False)
         self.setMouseTracking(True)
         self.setGeometry(vgeom)
         self.setCursor(Qt.CrossCursor)
 
+    def _ensure_focus(self) -> None:
+        if self.isVisible():
+            self.activateWindow()
+            self.raise_()
+            if self.text_editor is None:
+                self.setFocus()
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self.activateWindow()
-        self.raise_()
-        self.setFocus()
-        self.grabKeyboard()
+        apply_x11_fullscreen_all_monitors(self)
+        self._ensure_focus()
+        QTimer.singleShot(50, self._ensure_focus)
+
+    def closeEvent(self, event) -> None:
+        super().closeEvent(event)
+        QApplication.quit()
 
     def close_app(self) -> None:
-        self.releaseKeyboard()
+        self.hide()
         QApplication.quit()
 
     def monitor_for_point(self, pt: QPointF) -> QRect:
@@ -716,7 +827,6 @@ class MausShotOverlay(QWidget):
 
     def start_inline_text(self, pos: QPointF) -> None:
         self.commit_inline_text()
-        self.releaseKeyboard()
         ed = InlineTextEditor(self, pos, self.current_color, STROKE_SIZES[self.current_size_idx])
         ed.show()
         ed.setFocus()
@@ -733,7 +843,6 @@ class MausShotOverlay(QWidget):
             self.text_editor.deleteLater()
             self.text_editor = None
             self.setFocus()
-            self.grabKeyboard()
             self.update()
 
     def cancel_inline_text(self) -> None:
@@ -741,7 +850,6 @@ class MausShotOverlay(QWidget):
             self.text_editor.deleteLater()
             self.text_editor = None
             self.setFocus()
-            self.grabKeyboard()
             self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -1020,74 +1128,93 @@ class MausShotOverlay(QWidget):
         return cropped
 
     def hide_overlay(self) -> None:
-        self.releaseKeyboard()
         self.hide()
         QApplication.processEvents()
 
     def action_copy(self) -> None:
-        pm = self.render_cropped_pixmap()
-        if not pm:
-            return
-        fd, tmp_path = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
-        os.close(fd)
-        pm.save(tmp_path, "PNG")
-        self.hide_overlay()
-        spawn_detached([sys.executable, os.path.abspath(__file__), "--serve-clipboard", tmp_path])
-        notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
+        try:
+            pm = self.render_cropped_pixmap()
+            if not pm:
+                return
+            fd, tmp_path = tempfile.mkstemp(prefix="mausshot_clip_", suffix=".png")
+            os.close(fd)
+            pm.save(tmp_path, "PNG")
+            self.hide_overlay()
+            spawn_detached([sys.executable, os.path.abspath(__file__), "--serve-clipboard", tmp_path])
+            notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
+        except Exception as e:
+            self.hide_overlay()
+            notify(APP_NAME, f"Lỗi copy ảnh: {e}")
         QApplication.quit()
 
     def action_save(self) -> None:
-        pm = self.render_cropped_pixmap()
-        if not pm:
-            return
-        os.makedirs(SAVE_DIR, exist_ok=True)
-        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        out_path = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
-        pm.save(out_path, "PNG")
-        self.hide_overlay()
-        notify(APP_NAME, f"Đã lưu ảnh: {out_path}")
+        try:
+            pm = self.render_cropped_pixmap()
+            if not pm:
+                return
+            os.makedirs(SAVE_DIR, exist_ok=True)
+            ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            out_path = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
+            pm.save(out_path, "PNG")
+            self.hide_overlay()
+            notify(APP_NAME, f"Đã lưu ảnh: {out_path}")
+        except Exception as e:
+            self.hide_overlay()
+            notify(APP_NAME, f"Lỗi lưu ảnh: {e}")
         QApplication.quit()
 
     def action_save_as(self) -> None:
-        pm = self.render_cropped_pixmap()
-        if not pm:
-            return
-        self.hide_overlay()
-        os.makedirs(SAVE_DIR, exist_ok=True)
-        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        default_path = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
-        chosen, _ = QFileDialog.getSaveFileName(
-            None,
-            "Lưu ảnh chụp màn hình",
-            default_path,
-            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)",
-        )
-        if chosen:
-            fmt = "JPEG" if chosen.lower().endswith((".jpg", ".jpeg")) else "PNG"
-            pm.save(chosen, fmt)
-            notify(APP_NAME, f"Đã lưu ảnh: {chosen}")
+        try:
+            pm = self.render_cropped_pixmap()
+            if not pm:
+                return
+            self.hide_overlay()
+            os.makedirs(SAVE_DIR, exist_ok=True)
+            ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            default_path = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
+            chosen, _ = QFileDialog.getSaveFileName(
+                None,
+                "Lưu ảnh chụp màn hình",
+                default_path,
+                "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)",
+            )
+            if chosen:
+                fmt = "JPEG" if chosen.lower().endswith((".jpg", ".jpeg")) else "PNG"
+                pm.save(chosen, fmt)
+                notify(APP_NAME, f"Đã lưu ảnh: {chosen}")
+        except Exception as e:
+            self.hide_overlay()
+            notify(APP_NAME, f"Lỗi lưu ảnh: {e}")
         QApplication.quit()
 
     def action_pin(self) -> None:
-        pm = self.render_cropped_pixmap()
-        if not pm:
-            return
-        fd, tmp_path = tempfile.mkstemp(prefix="mausshot_pin_", suffix=".png")
-        os.close(fd)
-        pm.save(tmp_path, "PNG")
-        self.hide_overlay()
-        spawn_detached([sys.executable, os.path.abspath(__file__), "--pin", tmp_path])
+        try:
+            pm = self.render_cropped_pixmap()
+            if not pm:
+                return
+            fd, tmp_path = tempfile.mkstemp(prefix="mausshot_pin_", suffix=".png")
+            os.close(fd)
+            pm.save(tmp_path, "PNG")
+            self.hide_overlay()
+            spawn_detached([sys.executable, os.path.abspath(__file__), "--pin", tmp_path])
+        except Exception as e:
+            self.hide_overlay()
+            notify(APP_NAME, f"Lỗi ghim ảnh: {e}")
         QApplication.quit()
 
     def action_upload(self) -> None:
-        pm = self.render_cropped_pixmap()
-        if not pm:
-            return
-        fd, tmp_path = tempfile.mkstemp(prefix="mausshot_up_", suffix=".png")
-        os.close(fd)
-        pm.save(tmp_path, "PNG")
-        self.hide_overlay()
-        spawn_detached([sys.executable, os.path.abspath(__file__), "--upload", tmp_path])
+        try:
+            pm = self.render_cropped_pixmap()
+            if not pm:
+                return
+            fd, tmp_path = tempfile.mkstemp(prefix="mausshot_up_", suffix=".png")
+            os.close(fd)
+            pm.save(tmp_path, "PNG")
+            self.hide_overlay()
+            spawn_detached([sys.executable, os.path.abspath(__file__), "--upload", tmp_path])
+        except Exception as e:
+            self.hide_overlay()
+            notify(APP_NAME, f"Lỗi upload ảnh: {e}")
         QApplication.quit()
 
 
@@ -1265,6 +1392,27 @@ def main() -> None:
 
     monitors = [s.geometry().translated(-vgeom.topLeft()) for s in app.screens()]
     overlay = MausShotOverlay(full_pixmap, vgeom, monitors)
+
+    def handle_signal(_signum, _frame) -> None:
+        overlay.close_app()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+    sig_pump = QTimer()
+    sig_pump.timeout.connect(lambda: None)
+    sig_pump.start(150)
+
+    def handle_exception(exc_type, exc_value, exc_tb) -> None:
+        try:
+            overlay.hide()
+        except Exception:
+            pass
+        notify(APP_NAME, f"Lỗi không mong muốn: {exc_value}")
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+        QApplication.quit()
+
+    sys.excepthook = handle_exception
+
     overlay.show()
     app.exec_()
 
