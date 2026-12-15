@@ -4,8 +4,11 @@
 import argparse
 import ctypes
 import datetime
+import getpass
 import math
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,7 +16,19 @@ import tempfile
 import urllib.request
 import uuid
 
-from PyQt5.QtCore import QEvent, QLockFile, QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PyQt5.QtCore import (
+    QAbstractNativeEventFilter,
+    QEvent,
+    QLockFile,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
 from PyQt5.QtGui import (
     QColor,
     QFont,
@@ -27,16 +42,23 @@ from PyQt5.QtGui import (
     QPixmap,
     QPolygonF,
 )
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtWidgets import (
+    QAction,
     QApplication,
     QFileDialog,
     QLabel,
+    QMenu,
     QPlainTextEdit,
+    QSystemTrayIcon,
     QWidget,
 )
 
 APP_NAME = "MausShot"
-LOCK_PATH = os.path.join(tempfile.gettempdir(), "mausshot_instance.lock")
+_USER_TAG = re.sub(r"[^A-Za-z0-9_]", "_", getpass.getuser() or "user")
+LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_instance_{_USER_TAG}.lock")
+TRAY_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_tray_{_USER_TAG}.lock")
+IPC_SERVER_NAME = f"mausshot_ipc_{_USER_TAG}"
 SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
 RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(RESOURCE_DIR, "mausshot.svg")
@@ -58,6 +80,38 @@ STROKE_SIZES = [2.5, 4.5, 8.0]
 BTN_SIZE = 32
 TB_PAD = 5
 TB_GAP = 3
+
+
+def is_wayland() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    return (
+        os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY"))
+    )
+
+
+def build_app_icon() -> QIcon:
+    if os.path.exists(ICON_PATH):
+        icon = QIcon(ICON_PATH)
+        if not icon.isNull() and not icon.pixmap(32, 32).isNull():
+            return icon
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(147, 51, 234))
+    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+    p.setPen(QPen(QColor(255, 255, 255), 4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(Qt.NoBrush)
+    p.drawRect(18, 18, 28, 28)
+    p.drawLine(12, 24, 18, 24)
+    p.drawLine(24, 12, 24, 18)
+    p.drawLine(46, 40, 52, 40)
+    p.drawLine(40, 46, 40, 52)
+    p.end()
+    return QIcon(pm)
 
 
 def self_command(*extra_args: str) -> list[str]:
@@ -480,11 +534,13 @@ class InlineTextEditor(QPlainTextEdit):
 
 
 class MausShotOverlay(QWidget):
-    def __init__(self, full_pixmap: QPixmap, vgeom: QRect, monitors: list[QRect]):
+    def __init__(self, full_pixmap: QPixmap, vgeom: QRect, monitors: list[QRect], on_done=None):
         super().__init__()
         self.full_pixmap = full_pixmap
         self.vgeom = vgeom
         self.monitors = monitors  # Relative to overlay (0, 0)
+        self.on_done = on_done
+        self._finished = False
         self.total_w = vgeom.width()
         self.total_h = vgeom.height()
 
@@ -524,7 +580,8 @@ class MausShotOverlay(QWidget):
 
     def _ensure_focus(self) -> None:
         if self.isVisible():
-            apply_x11_fullscreen_all_monitors(self)
+            if not is_wayland():
+                apply_x11_fullscreen_all_monitors(self)
             self.activateWindow()
             self.raise_()
             if self.text_editor is None:
@@ -535,13 +592,25 @@ class MausShotOverlay(QWidget):
         self._ensure_focus()
         QTimer.singleShot(50, self._ensure_focus)
 
+    def _finish_session(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self.hide()
+        if self.on_done is not None:
+            cb = self.on_done
+            self.deleteLater()
+            QTimer.singleShot(0, cb)
+        else:
+            QApplication.quit()
+
     def closeEvent(self, event) -> None:
         super().closeEvent(event)
-        QApplication.quit()
+        if not self._finished:
+            self._finish_session()
 
     def close_app(self) -> None:
-        self.hide()
-        QApplication.quit()
+        self._finish_session()
 
     def monitor_for_point(self, pt: QPointF) -> QRect:
         for m in self.monitors:
@@ -1187,17 +1256,20 @@ class MausShotOverlay(QWidget):
                 self.hide_overlay()
                 spawn_detached(self_command("--serve-clipboard", tmp_path))
                 notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
-                QApplication.quit()
+                self._finish_session()
             else:
                 QApplication.clipboard().setPixmap(pm)
                 self.hide_overlay()
                 notify(APP_NAME, f"Đã copy ảnh ({pm.width()}×{pm.height()}) vào clipboard")
-                QTimer.singleShot(250, QApplication.quit)
+                if self.on_done is not None:
+                    self._finish_session()
+                else:
+                    QTimer.singleShot(250, self._finish_session)
                 return
         except Exception as e:
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi copy ảnh: {e}")
-        QApplication.quit()
+        self._finish_session()
 
     def action_save(self) -> None:
         try:
@@ -1213,7 +1285,7 @@ class MausShotOverlay(QWidget):
         except Exception as e:
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi lưu ảnh: {e}")
-        QApplication.quit()
+        self._finish_session()
 
     def action_save_as(self) -> None:
         try:
@@ -1237,7 +1309,7 @@ class MausShotOverlay(QWidget):
         except Exception as e:
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi lưu ảnh: {e}")
-        QApplication.quit()
+        self._finish_session()
 
     def action_pin(self) -> None:
         try:
@@ -1252,7 +1324,7 @@ class MausShotOverlay(QWidget):
         except Exception as e:
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi ghim ảnh: {e}")
-        QApplication.quit()
+        self._finish_session()
 
     def action_upload(self) -> None:
         try:
@@ -1267,7 +1339,7 @@ class MausShotOverlay(QWidget):
         except Exception as e:
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi upload ảnh: {e}")
-        QApplication.quit()
+        self._finish_session()
 
 
 def run_clipboard_server(png_path: str) -> None:
@@ -1434,6 +1506,36 @@ def run_pin_window(png_path: str) -> None:
     app.exec_()
 
 
+def _capture_wayland_pixmap(vgeom: QRect) -> QPixmap:
+    fd, tmp_png = tempfile.mkstemp(prefix="mausshot_wl_", suffix=".png")
+    os.close(fd)
+    try:
+        candidates: list[list[str]] = []
+        if shutil.which("grim"):
+            candidates.append(["grim", tmp_png])
+        if shutil.which("spectacle"):
+            candidates.append(["spectacle", "-b", "-n", "-f", "-o", tmp_png])
+        if shutil.which("gnome-screenshot"):
+            candidates.append(["gnome-screenshot", "-f", tmp_png])
+        for cmd in candidates:
+            try:
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                if res.returncode == 0 and os.path.exists(tmp_png) and os.path.getsize(tmp_png) > 0:
+                    pm = QPixmap(tmp_png)
+                    if not pm.isNull():
+                        if pm.size() != vgeom.size() and not vgeom.size().isEmpty():
+                            pm = pm.scaled(vgeom.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                        return pm
+            except Exception:
+                continue
+    finally:
+        try:
+            os.remove(tmp_png)
+        except OSError:
+            pass
+    return QPixmap()
+
+
 def capture_virtual_desktop(app: QApplication) -> tuple[QPixmap, QRect, list[QRect]]:
     primary = app.primaryScreen()
     if primary is None:
@@ -1452,6 +1554,11 @@ def capture_virtual_desktop(app: QApplication) -> tuple[QPixmap, QRect, list[QRe
                 painter.drawPixmap(rel, spm)
         painter.end()
         return canvas, vgeom, monitors
+
+    if is_wayland():
+        wl_pm = _capture_wayland_pixmap(vgeom)
+        if not wl_pm.isNull():
+            return wl_pm, vgeom, monitors
 
     full_pixmap = primary.grabWindow(0, vgeom.x(), vgeom.y(), vgeom.width(), vgeom.height())
     return full_pixmap, vgeom, monitors
@@ -1502,34 +1609,391 @@ def acquire_single_instance_lock(lock_path: str) -> QLockFile | None:
     return None
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=APP_NAME)
-    parser.add_argument("--serve-clipboard", metavar="PNG", help="Internal clipboard server")
-    parser.add_argument("--pin", metavar="PNG", help="Show pinned floating screenshot")
-    parser.add_argument("--upload", metavar="PNG", help="Upload screenshot and copy link")
-    args = parser.parse_args()
+def send_ipc_capture() -> bool:
+    sock = QLocalSocket()
+    sock.connectToServer(IPC_SERVER_NAME)
+    if not sock.waitForConnected(250):
+        return False
+    sock.write(b"capture\n")
+    sock.flush()
+    sock.waitForBytesWritten(250)
+    sock.disconnectFromServer()
+    return True
 
-    if args.serve_clipboard:
-        run_clipboard_server(args.serve_clipboard)
-        return
-    if args.pin:
-        run_pin_window(args.pin)
-        return
-    if args.upload:
-        run_upload(args.upload)
-        return
 
+def _tray_launch_command_str() -> str:
+    cmd = self_command("--tray")
+    return subprocess.list2cmdline(cmd) if sys.platform == "win32" else " ".join(f'"{c}"' if " " in c else c for c in cmd)
+
+
+def _macos_plist_path() -> str:
+    return os.path.expanduser("~/Library/LaunchAgents/com.hathai2k2.mausshot.plist")
+
+
+def _linux_autostart_path() -> str:
+    return os.path.expanduser("~/.config/autostart/mausshot.desktop")
+
+
+def is_autostart_enabled() -> bool:
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as key:
+                winreg.QueryValueEx(key, APP_NAME)
+                return True
+        except Exception:
+            return False
+    if sys.platform == "darwin":
+        return os.path.exists(_macos_plist_path())
+    return os.path.exists(_linux_autostart_path())
+
+
+def set_autostart(enabled: bool) -> tuple[bool, str]:
+    try:
+        if sys.platform == "win32":
+            import winreg
+
+            run_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_path, 0, winreg.KEY_SET_VALUE) as key:
+                if enabled:
+                    winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, _tray_launch_command_str())
+                else:
+                    try:
+                        winreg.DeleteValue(key, APP_NAME)
+                    except FileNotFoundError:
+                        pass
+            return True, "Đã cập nhật tự khởi động trên Windows."
+
+        if sys.platform == "darwin":
+            plist_path = _macos_plist_path()
+            if enabled:
+                os.makedirs(os.path.dirname(plist_path), exist_ok=True)
+                args_xml = "\n".join(f"        <string>{a}</string>" for a in self_command("--tray"))
+                plist_body = (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                    '<plist version="1.0">\n<dict>\n'
+                    "    <key>Label</key><string>com.hathai2k2.mausshot</string>\n"
+                    "    <key>ProgramArguments</key>\n    <array>\n"
+                    f"{args_xml}\n"
+                    "    </array>\n"
+                    "    <key>RunAtLoad</key><true/>\n"
+                    "</dict>\n</plist>\n"
+                )
+                with open(plist_path, "w", encoding="utf-8") as f:
+                    f.write(plist_body)
+            elif os.path.exists(plist_path):
+                os.remove(plist_path)
+            return True, "Đã cập nhật tự khởi động trên macOS."
+
+        desktop_path = _linux_autostart_path()
+        if enabled:
+            os.makedirs(os.path.dirname(desktop_path), exist_ok=True)
+            icon_val = ICON_PATH if os.path.exists(ICON_PATH) else "mausshot"
+            body = (
+                "[Desktop Entry]\n"
+                "Name=MausShot Tray\n"
+                "Comment=Chụp ảnh và chú thích nhanh kiểu Lightshot\n"
+                f"Exec={_tray_launch_command_str()}\n"
+                f"Icon={icon_val}\n"
+                "Terminal=false\n"
+                "Type=Application\n"
+                "X-GNOME-Autostart-enabled=true\n"
+            )
+            with open(desktop_path, "w", encoding="utf-8") as f:
+                f.write(body)
+        elif os.path.exists(desktop_path):
+            os.remove(desktop_path)
+        return True, "Đã cập nhật tự khởi động trên Linux."
+    except Exception as e:
+        return False, f"Lỗi cài tự khởi động: {e}"
+
+
+def setup_gnome_keybind() -> tuple[bool, str]:
+    if not sys.platform.startswith("linux") or not shutil.which("gsettings"):
+        return False, "Không tìm thấy gsettings (chỉ áp dụng cho GNOME)."
+    try:
+        import ast
+
+        cmd_target = shutil.which("mausshot") or os.path.expanduser("~/.local/bin/mausshot")
+        if not os.path.exists(cmd_target):
+            cmd_target = " ".join(self_command("--capture"))
+
+        subprocess.run(
+            ["gsettings", "set", "org.gnome.shell.keybindings", "show-screenshot-ui", "['<Super>Print']"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mausshot/"
+        raw = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"],
+            text=True,
+        ).strip()
+        items = [] if raw.startswith("@as ") else list(ast.literal_eval(raw))
+        if base not in items:
+            items.append(base)
+        subprocess.run(
+            ["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", str(items)],
+            check=True,
+        )
+        schema = f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{base}"
+        subprocess.run(["gsettings", "set", schema, "name", "MausShot"], check=True)
+        subprocess.run(["gsettings", "set", schema, "command", cmd_target], check=True)
+        subprocess.run(["gsettings", "set", schema, "binding", "Print"], check=True)
+        return True, f"Đã gán phím PrtSc -> {cmd_target}"
+    except Exception as e:
+        return False, f"Không gán được phím PrtSc: {e}"
+
+
+class _HotKeyBridge(QObject):
+    triggered = pyqtSignal()
+
+
+class WinHotKeyFilter(QAbstractNativeEventFilter):
+    WM_HOTKEY = 0x0312
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_NOREPEAT = 0x4000
+    VK_SNAPSHOT = 0x2C
+
+    def __init__(self, on_trigger):
+        super().__init__()
+        self.on_trigger = on_trigger
+        self.registered_ids: list[int] = []
+        self.active_labels: list[str] = []
+
+        try:
+            user32 = ctypes.windll.user32
+            if user32.RegisterHotKey(None, 1, self.MOD_NOREPEAT, self.VK_SNAPSHOT):
+                self.registered_ids.append(1)
+                self.active_labels.append("PrtSc")
+            if user32.RegisterHotKey(None, 2, self.MOD_CONTROL | self.MOD_ALT | self.MOD_NOREPEAT, ord("S")):
+                self.registered_ids.append(2)
+                self.active_labels.append("Ctrl+Alt+S")
+        except Exception:
+            pass
+
+    def nativeEventFilter(self, event_type, message):
+        if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                import ctypes.wintypes
+
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == self.WM_HOTKEY and msg.wParam in self.registered_ids:
+                    QTimer.singleShot(0, self.on_trigger)
+                    return True, 0
+            except Exception:
+                pass
+        return False, 0
+
+    def unregister(self) -> None:
+        try:
+            user32 = ctypes.windll.user32
+            for hid in self.registered_ids:
+                user32.UnregisterHotKey(None, hid)
+        except Exception:
+            pass
+        self.registered_ids.clear()
+
+
+class PynputHotKeyManager:
+    def __init__(self, on_trigger):
+        self.bridge = _HotKeyBridge()
+        self.bridge.triggered.connect(on_trigger)
+        self.listener = None
+        self.active_labels: list[str] = []
+
+        try:
+            from pynput import keyboard
+
+            if sys.platform == "darwin":
+                mapping = {
+                    "<cmd>+<shift>+2": self._emit,
+                    "<ctrl>+<alt>+s": self._emit,
+                }
+                labels = ["Cmd+Shift+2", "Ctrl+Alt+S"]
+            else:
+                mapping = {
+                    "<print_screen>": self._emit,
+                    "<ctrl>+<alt>+s": self._emit,
+                }
+                labels = ["PrtSc", "Ctrl+Alt+S"]
+
+            self.listener = keyboard.GlobalHotKeys(mapping)
+            self.listener.daemon = True
+            self.listener.start()
+            self.active_labels = labels
+        except Exception:
+            self.listener = None
+
+    def _emit(self) -> None:
+        self.bridge.triggered.emit()
+
+    def stop(self) -> None:
+        if self.listener is not None:
+            try:
+                self.listener.stop()
+            except Exception:
+                pass
+            self.listener = None
+
+
+class MausShotTrayApp(QObject):
+    def __init__(self, app: QApplication):
+        super().__init__()
+        self.app = app
+        self.overlay: MausShotOverlay | None = None
+        self.capturing = False
+        self.win_filter: WinHotKeyFilter | None = None
+        self.pynput_mgr: PynputHotKeyManager | None = None
+
+        self.tray = QSystemTrayIcon(build_app_icon(), app)
+        self.tray.setToolTip(f"{APP_NAME} — Bấm để chụp màn hình")
+        self.tray.activated.connect(self._on_tray_activated)
+
+        self._setup_hotkeys()
+        self._build_menu()
+        self.tray.show()
+
+        self.ipc_server = QLocalServer(self)
+        QLocalServer.removeServer(IPC_SERVER_NAME)
+        if self.ipc_server.listen(IPC_SERVER_NAME):
+            self.ipc_server.newConnection.connect(self._on_ipc_connection)
+
+        hotkey_text = " / ".join(self.active_labels) if self.active_labels else "Bấm icon ở khay hệ thống"
+        self.tray.showMessage(
+            APP_NAME,
+            f"Đang chạy nền. Phím tắt: {hotkey_text}",
+            QSystemTrayIcon.Information,
+            3500,
+        )
+
+    def _setup_hotkeys(self) -> None:
+        self.active_labels: list[str] = []
+        if sys.platform == "win32":
+            self.win_filter = WinHotKeyFilter(self.trigger_capture)
+            self.app.installNativeEventFilter(self.win_filter)
+            self.active_labels = list(self.win_filter.active_labels)
+        else:
+            self.pynput_mgr = PynputHotKeyManager(self.trigger_capture)
+            self.active_labels = list(self.pynput_mgr.active_labels)
+
+    def _build_menu(self) -> None:
+        menu = QMenu()
+        act_capture = QAction("Chụp màn hình ngay", menu)
+        act_capture.triggered.connect(lambda: QTimer.singleShot(180, self.start_capture))
+        menu.addAction(act_capture)
+
+        hotkey_str = " / ".join(self.active_labels) if self.active_labels else "Chưa bật phím tắt"
+        act_hk = QAction(f"Phím tắt: {hotkey_str}", menu)
+        act_hk.setEnabled(False)
+        menu.addAction(act_hk)
+
+        menu.addSeparator()
+
+        self.act_autostart = QAction("Tự khởi động cùng máy", menu)
+        self.act_autostart.setCheckable(True)
+        self.act_autostart.setChecked(is_autostart_enabled())
+        self.act_autostart.triggered.connect(self._toggle_autostart)
+        menu.addAction(self.act_autostart)
+
+        if sys.platform.startswith("linux"):
+            act_gnome = QAction("Gán phím PrtSc (GNOME)", menu)
+            act_gnome.triggered.connect(self._bind_gnome_hotkey)
+            menu.addAction(act_gnome)
+
+        menu.addSeparator()
+        act_quit = QAction("Thoát MausShot", menu)
+        act_quit.triggered.connect(self.quit_tray)
+        menu.addAction(act_quit)
+
+        self.tray.setContextMenu(menu)
+
+    def _toggle_autostart(self, checked: bool) -> None:
+        ok, msg = set_autostart(checked)
+        self.act_autostart.setChecked(is_autostart_enabled())
+        notify(APP_NAME, msg)
+
+    def _bind_gnome_hotkey(self) -> None:
+        _ok, msg = setup_gnome_keybind()
+        notify(APP_NAME, msg)
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            QTimer.singleShot(40, self.start_capture)
+
+    def _on_ipc_connection(self) -> None:
+        while self.ipc_server.hasPendingConnections():
+            sock = self.ipc_server.nextPendingConnection()
+            if sock is None:
+                continue
+            if sock.waitForReadyRead(100):
+                data = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
+                if "capture" in data:
+                    QTimer.singleShot(20, self.trigger_capture)
+            sock.disconnectFromServer()
+
+    def trigger_capture(self) -> None:
+        if self.capturing or self.overlay is not None:
+            if self.overlay is not None:
+                self.overlay._ensure_focus()
+            return
+        self.start_capture()
+
+    def start_capture(self) -> None:
+        if self.capturing or self.overlay is not None:
+            return
+        self.capturing = True
+        full_pixmap, vgeom, monitors = capture_virtual_desktop(self.app)
+        if full_pixmap.isNull():
+            self.capturing = False
+            notify(APP_NAME, "Không chụp được màn hình.")
+            return
+        self.overlay = MausShotOverlay(full_pixmap, vgeom, monitors, on_done=self._on_overlay_done)
+        if sys.platform.startswith("linux") and not is_wayland():
+            self.overlay.showFullScreen()
+        else:
+            self.overlay.show()
+
+    def _on_overlay_done(self) -> None:
+        self.overlay = None
+        self.capturing = False
+
+    def cleanup(self) -> None:
+        if self.win_filter is not None:
+            self.app.removeNativeEventFilter(self.win_filter)
+            self.win_filter.unregister()
+        if self.pynput_mgr is not None:
+            self.pynput_mgr.stop()
+        try:
+            self.ipc_server.close()
+            QLocalServer.removeServer(IPC_SERVER_NAME)
+        except Exception:
+            pass
+        self.tray.hide()
+
+    def quit_tray(self) -> None:
+        if self.overlay is not None:
+            self.overlay.hide()
+            self.overlay = None
+        self.cleanup()
+        self.app.quit()
+
+
+def run_capture_once() -> None:
     lock_file = acquire_single_instance_lock(LOCK_PATH)
     if lock_file is None:
         return
 
     app = QApplication(sys.argv)
-    if os.path.exists(ICON_PATH):
-        app.setWindowIcon(QIcon(ICON_PATH))
+    app.setWindowIcon(build_app_icon())
 
     full_pixmap, vgeom, monitors = capture_virtual_desktop(app)
     if full_pixmap.isNull():
         notify(APP_NAME, "Không chụp được màn hình.")
+        lock_file.unlock()
         sys.exit(1)
 
     overlay = MausShotOverlay(full_pixmap, vgeom, monitors)
@@ -1554,12 +2018,108 @@ def main() -> None:
 
     sys.excepthook = handle_exception
 
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") and not is_wayland():
         overlay.showFullScreen()
     else:
         overlay.show()
     app.exec_()
     lock_file.unlock()
+
+
+def run_tray_mode() -> None:
+    lock_file = acquire_single_instance_lock(TRAY_LOCK_PATH)
+    if lock_file is None:
+        send_ipc_capture()
+        return
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(build_app_icon())
+
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        lock_file.unlock()
+        run_capture_once()
+        return
+
+    tray_app = MausShotTrayApp(app)
+
+    def handle_signal(_signum, _frame) -> None:
+        tray_app.quit_tray()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+    sig_pump = QTimer()
+    sig_pump.timeout.connect(lambda: None)
+    sig_pump.start(200)
+
+    def handle_exception(exc_type, exc_value, exc_tb) -> None:
+        if tray_app.overlay is not None:
+            try:
+                tray_app.overlay.hide()
+            except Exception:
+                pass
+            tray_app._on_overlay_done()
+        notify(APP_NAME, f"Lỗi không mong muốn: {exc_value}")
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = handle_exception
+
+    app.exec_()
+    tray_app.cleanup()
+    lock_file.unlock()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser.add_argument("--serve-clipboard", metavar="PNG", help="Internal clipboard server")
+    parser.add_argument("--pin", metavar="PNG", help="Show pinned floating screenshot")
+    parser.add_argument("--upload", metavar="PNG", help="Upload screenshot and copy link")
+    parser.add_argument("--tray", action="store_true", help="Run in background system tray with global hotkeys")
+    parser.add_argument("--capture", action="store_true", help="Capture screen immediately")
+    parser.add_argument("--setup-hotkey", action="store_true", help="Bind PrtSc key on GNOME desktop (Linux)")
+    parser.add_argument("--autostart", choices=("on", "off"), help="Enable or disable login autostart")
+    args = parser.parse_args()
+
+    if args.serve_clipboard:
+        run_clipboard_server(args.serve_clipboard)
+        return
+    if args.pin:
+        run_pin_window(args.pin)
+        return
+    if args.upload:
+        run_upload(args.upload)
+        return
+    if args.setup_hotkey:
+        ok, msg = setup_gnome_keybind()
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if args.autostart:
+        ok, msg = set_autostart(args.autostart == "on")
+        print(msg)
+        sys.exit(0 if ok else 1)
+
+    if args.capture:
+        # If tray is already running, trigger it via IPC for instant capture
+        if send_ipc_capture():
+            return
+        run_capture_once()
+        return
+
+    if args.tray:
+        run_tray_mode()
+        return
+
+    # Default behavior:
+    # - If a tray daemon is already running, trigger capture immediately.
+    # - On Windows & macOS, launch into the background System Tray (Lightshot-style).
+    # - On Linux, capture immediately (optimal for OS PrtSc keybinds).
+    if send_ipc_capture():
+        return
+
+    if sys.platform in ("win32", "darwin"):
+        run_tray_mode()
+    else:
+        run_capture_once()
 
 
 if __name__ == "__main__":

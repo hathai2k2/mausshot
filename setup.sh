@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="hathai2k2/mausshot"
+API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+TMP_DIR="$(mktemp -d /tmp/mausshot-setup.XXXXXX)"
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+echo "==> Đang kiểm tra phiên bản MausShot mới nhất..."
+RELEASE_JSON="$(curl -fsSL "$API_URL" 2>/dev/null || true)"
+DEB_URL=""
+TAR_URL=""
+
+if [ -n "$RELEASE_JSON" ]; then
+  DEB_URL="$(printf '%s' "$RELEASE_JSON" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+for a in d.get("assets",[]):
+    if a.get("name","").endswith("_all.deb"):
+        print(a["browser_download_url"]); break' 2>/dev/null || true)"
+  TAR_URL="$(printf '%s' "$RELEASE_JSON" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+for a in d.get("assets",[]):
+    if a.get("name","").endswith("-linux.tar.gz"):
+        print(a["browser_download_url"]); break' 2>/dev/null || true)"
+fi
+
+if command -v apt-get >/dev/null 2>&1 && [ -n "$DEB_URL" ] && [ "${MAUSSHOT_USER_INSTALL:-0}" != "1" ]; then
+  echo "==> Tải gói .deb: $DEB_URL"
+  DEB_FILE="$TMP_DIR/mausshot.deb"
+  curl -fsSL "$DEB_URL" -o "$DEB_FILE"
+  echo "==> Cài đặt MausShot bằng apt (có thể cần nhập mật khẩu sudo)..."
+  sudo apt-get update -qq
+  sudo apt-get install -y "$DEB_FILE"
+  if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    if ! command -v grim >/dev/null 2>&1 && ! command -v gnome-screenshot >/dev/null 2>&1; then
+      sudo apt-get install -y gnome-screenshot || true
+    fi
+  fi
+  echo "==> Đang tự động gán phím PrtSc..."
+  mausshot --setup-hotkey || true
+  echo "==> Xong! Bấm PrtSc (Print) để chụp màn hình ngay."
+  exit 0
+fi
+
+APP_DIR="$HOME/.local/share/mausshot"
+mkdir -p "$APP_DIR"
+if [ -n "$TAR_URL" ]; then
+  echo "==> Tải bản portable Linux: $TAR_URL"
+  TAR_FILE="$TMP_DIR/mausshot-linux.tar.gz"
+  curl -fsSL "$TAR_URL" -o "$TAR_FILE"
+  tar -xzf "$TAR_FILE" -C "$TMP_DIR"
+  EXTRACTED_DIR="$(find "$TMP_DIR" -maxdepth 1 -type d -name 'mausshot-*' | head -n 1)"
+  cp -a "$EXTRACTED_DIR"/. "$APP_DIR"/
+else
+  echo "==> Clone trực tiếp từ GitHub..."
+  if [ -d "$APP_DIR/.git" ]; then
+    git -C "$APP_DIR" pull --ff-only
+  else
+    rm -rf "$APP_DIR"
+    git clone "https://github.com/${REPO}.git" "$APP_DIR"
+  fi
+fi
+
+chmod +x "$APP_DIR/install.sh"
+"$APP_DIR/install.sh"

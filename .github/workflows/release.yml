@@ -62,7 +62,7 @@ jobs:
         shell: pwsh
         run: |
           python packaging/make-icon.py mausshot.svg --ico mausshot.ico
-          pyinstaller --noconfirm --clean --windowed --onefile --name MausShot --icon mausshot.ico --add-data "mausshot.svg;." mausshot.py
+          pyinstaller --noconfirm --clean --windowed --onefile --name MausShot --icon mausshot.ico --hidden-import PyQt5.QtNetwork --hidden-import PyQt5.QtSvg --add-data "mausshot.svg;." mausshot.py
           New-Item -ItemType Directory -Force -Path stage | Out-Null
           Copy-Item dist/MausShot.exe stage/MausShot.exe
           Copy-Item README.md stage/README.md
@@ -82,7 +82,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install dependencies
-        run: python -m pip install --upgrade pip PyQt5 pyinstaller
+        run: python -m pip install --upgrade pip PyQt5 pyinstaller pynput
       - name: Generate .icns and build MausShot.app
         run: |
           mkdir -p MausShot.iconset
@@ -92,7 +92,7 @@ jobs:
             python packaging/make-icon.py mausshot.svg --png "MausShot.iconset/icon_${sz}x${sz}@2x.png" --size "$sz2"
           done
           iconutil -c icns MausShot.iconset -o MausShot.icns
-          pyinstaller --noconfirm --clean --windowed --onedir --name MausShot --icon MausShot.icns --osx-bundle-identifier com.hathai2k2.mausshot --add-data "mausshot.svg:." mausshot.py
+          pyinstaller --noconfirm --clean --windowed --onedir --name MausShot --icon MausShot.icns --osx-bundle-identifier com.hathai2k2.mausshot --hidden-import PyQt5.QtNetwork --hidden-import PyQt5.QtSvg --collect-submodules pynput --add-data "mausshot.svg:." mausshot.py
           mkdir -p stage
           ditto dist/MausShot.app stage/MausShot.app
           cp README.md LICENSE stage/
