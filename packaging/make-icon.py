@@ -33,6 +33,30 @@ def main() -> None:
     args = parser.parse_args()
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    # Ensure Qt locates its bundled plugins even on PyQt5 5.15.12+ / headless CI runners
+    if not os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH"):
+        try:
+            from PyQt5.QtCore import QLibraryInfo
+
+            plugins_dir = QLibraryInfo.location(QLibraryInfo.PluginsPath)
+            if not plugins_dir or not os.path.isdir(plugins_dir):
+                import PyQt5
+
+                qt_root = os.path.dirname(PyQt5.__file__)
+                for cand in (
+                    os.path.join(qt_root, "Qt5", "plugins"),
+                    os.path.join(qt_root, "Qt", "plugins"),
+                ):
+                    if os.path.isdir(cand):
+                        plugins_dir = cand
+                        break
+            if plugins_dir and os.path.isdir(plugins_dir):
+                os.environ.setdefault("QT_PLUGIN_PATH", plugins_dir)
+                plat_dir = os.path.join(plugins_dir, "platforms")
+                if os.path.isdir(plat_dir):
+                    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = plat_dir
+        except Exception:
+            pass
     _app = QApplication(sys.argv)
 
     if args.png:
