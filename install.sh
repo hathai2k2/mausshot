@@ -53,4 +53,7 @@ if [ "${MAUSSHOT_SKIP_KEYBIND:-0}" != "1" ] && [ "$HOME" = "$REAL_HOME" ] && com
   "$BIN_DIR/mausshot" --setup-hotkey || true
 fi
 
-echo "MausShot installed! Press PrtSc or Ctrl+Alt+S to capture."
+echo "MausShot installed! Press PrtSc or Ctrl+Alt+S to capture (Ctrl+R for video)."
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "Note: install ffmpeg for video recording: sudo apt install -y ffmpeg"
+fi

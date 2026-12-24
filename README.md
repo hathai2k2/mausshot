@@ -7,7 +7,13 @@ Lightweight Lightshot-style screenshot & annotation tool for **Linux, Windows, a
 - Background **System Tray / Menu Bar** mode (`--tray`, default on Windows & macOS) with global hotkeys, IPC trigger, and login autostart toggle
 - Floating Lightshot-style toolbars:
   - **Annotations:** Pen (`1`), Line (`2`), Arrow (`3`), Rectangle (`4`), Highlighter (`5`), Text (`6`), Blur / Pixelate (`7`), Color & Stroke palette, Undo (`Ctrl+Z` / `Cmd+Z`)
-  - **Actions:** Upload & copy link (`Ctrl+U`), Pin floating preview (`Ctrl+P`), Save As (`Ctrl+Shift+S`), Quick Save (`Ctrl+S`), Copy to clipboard (`Ctrl+C` / `Enter` / double-click), Cancel (`Esc` / right-click)
+  - **Actions:** Record Video (`Ctrl+R`), Upload & copy link (`Ctrl+U`), Pin floating preview (`Ctrl+P`), Save As (`Ctrl+Shift+S`), Quick Save (`Ctrl+S`), Copy to clipboard (`Ctrl+C` / `Enter` / double-click), Cancel (`Esc` / right-click)
+- **Region Video Recording** (saved to `~/Videos/MausShot`):
+  - Click the red Record button or press `Ctrl+R` (or run `mausshot --record`)
+  - **X11:** `ffmpeg` (`x11grab` + `libx264` + PulseAudio/PipeWire)
+  - **Wayland (Ubuntu 22.04 / 24.04 GNOME & KDE):** Native `org.freedesktop.portal.ScreenCast` + **PipeWire** + **GStreamer** (`pipewiresrc` + `videocrop` + `vp8enc`/`opusenc`, saves a `restore_token` after first approval so future recordings don't re-prompt), then exported via `ffmpeg` to MP4/GIF
+  - Click-through border outside the capture rectangle so UI chrome stays out of the video
+  - Floating draggable control bar: **MP4 / GIF** toggle, **15 / 30 / 60 fps**, audio source (**Off / System / Mic** on Linux PulseAudio/PipeWire), **Pause / Resume** (clean segment concat), elapsed timer, and quick post-record actions (**Open / Folder / Copy path / Upload**)
 
 ## 1-Command Auto-Setup (New Machine)
 
@@ -39,5 +45,7 @@ Download from [Releases](https://github.com/hathai2k2/mausshot/releases):
 - `mausshot` — Immediate capture on Linux; System Tray on Windows/macOS (or triggers capture if Tray is already running)
 - `mausshot --tray` — Run in System Tray with global hotkeys
 - `mausshot --capture` — Capture immediately (or trigger running Tray instance)
+- `mausshot --record` — Open selection overlay in video recording mode
+- `mausshot --record-region X Y W H` — Open floating recorder bar directly for a region (optional `--auto-start`)
 - `mausshot --setup-hotkey` — Bind `PrtSc` on GNOME desktop (Linux)
 - `mausshot --autostart on|off` — Enable/disable login autostart

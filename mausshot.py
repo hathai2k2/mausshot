@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """MausShot - Lightweight Lightshot-style screenshot & annotation tool (Linux / Windows / macOS)."""
 
+from __future__ import annotations
+
 import argparse
 import ctypes
 import datetime
 import getpass
 import math
+import mimetypes
 import os
 import re
 import shutil
@@ -13,8 +16,506 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 import uuid
+
+# Early self-contained dispatch for Wayland ScreenCast Portal helper so it can run
+# under system /usr/bin/python3 (which has python3-gi/GStreamer) even when MausShot
+# itself runs inside a .venv without gi (or system python3 lacks PyQt5).
+SCREENCAST_TOKEN_PATH = os.path.expanduser("~/.config/mausshot/screencast_token")
+
+
+def _read_screencast_token() -> str:
+    try:
+        if os.path.exists(SCREENCAST_TOKEN_PATH):
+            with open(SCREENCAST_TOKEN_PATH, "r", encoding="utf-8") as f:
+                return f.read().strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _save_screencast_token(token: str) -> None:
+    if not token:
+        return
+    try:
+        os.makedirs(os.path.dirname(SCREENCAST_TOKEN_PATH), exist_ok=True)
+        with open(SCREENCAST_TOKEN_PATH, "w", encoding="utf-8") as f:
+            f.write(token.strip())
+        os.chmod(SCREENCAST_TOKEN_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def _clear_screencast_token() -> None:
+    try:
+        if os.path.exists(SCREENCAST_TOKEN_PATH):
+            os.remove(SCREENCAST_TOKEN_PATH)
+    except OSError:
+        pass
+
+
+def run_wayland_portal_recorder(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    fps: int,
+    screen_w: int = 0,
+    screen_h: int = 0,
+) -> None:
+    """Subprocess helper: captures a Wayland region via ScreenCast Portal + PipeWire + GStreamer.
+
+    Communicates with the parent process using newline-delimited JSON on stdin/stdout:
+      - Ready handshake: {"event": "portal_ready", "node_id": N, "stream_w": W, "stream_h": H, ...}
+      - Commands on stdin:
+          {"cmd": "start", "out": "<path.mkv>", "audio_source": "<pulse_src_or_empty>"}
+          {"cmd": "stop"}
+          {"cmd": "quit"}
+    """
+    import json
+
+    def emit(obj: dict) -> None:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    try:
+        import gi
+
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gio, GLib, Gst
+    except Exception as e:
+        emit({"event": "error", "msg": f"Thiếu PyGObject/GStreamer ({e}). Cài: sudo apt install -y python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-good"})
+        return
+
+    Gst.init(None)
+    if Gst.ElementFactory.find("pipewiresrc") is None:
+        emit({"event": "error", "msg": "Thiếu plugin GStreamer pipewiresrc. Cài: sudo apt install -y gstreamer1.0-pipewire"})
+        return
+    if Gst.ElementFactory.find("matroskamux") is None:
+        emit({"event": "error", "msg": "Thiếu plugin GStreamer matroskamux. Cài: sudo apt install -y gstreamer1.0-plugins-good"})
+        return
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+    portal_dest = "org.freedesktop.portal.Desktop"
+    portal_path = "/org/freedesktop/portal/desktop"
+    iface = "org.freedesktop.portal.ScreenCast"
+
+    try:
+        ver_var = bus.call_sync(
+            portal_dest,
+            portal_path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            GLib.Variant("(ss)", (iface, "version")),
+            GLib.VariantType("(v)"),
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+        portal_version = int(ver_var.unpack()[0])
+    except Exception:
+        portal_version = 1
+
+    def portal_request(method: str, args_variant: GLib.Variant, token: str, timeout_s: int = 90) -> tuple[int, dict]:
+        req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+        loop = GLib.MainLoop()
+        result: dict = {"code": -1, "data": {}}
+        subs: list[int] = []
+
+        def on_response(_conn, _sender, _path, _iface, _signal, params) -> None:
+            try:
+                code, data = params.unpack()
+                result["code"] = int(code)
+                result["data"] = dict(data) if isinstance(data, dict) else {}
+            except Exception:
+                result["code"] = 2
+            loop.quit()
+
+        subs.append(
+            bus.signal_subscribe(
+                portal_dest,
+                "org.freedesktop.portal.Request",
+                "Response",
+                req_path,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                on_response,
+            )
+        )
+        try:
+            reply = bus.call_sync(
+                portal_dest,
+                portal_path,
+                iface,
+                method,
+                args_variant,
+                GLib.VariantType("(o)"),
+                Gio.DBusCallFlags.NONE,
+                10000,
+                None,
+            )
+            actual_path = reply.unpack()[0]
+            if actual_path and actual_path != req_path:
+                subs.append(
+                    bus.signal_subscribe(
+                        portal_dest,
+                        "org.freedesktop.portal.Request",
+                        "Response",
+                        actual_path,
+                        None,
+                        Gio.DBusSignalFlags.NONE,
+                        on_response,
+                    )
+                )
+        except Exception as e:
+            for sid in subs:
+                bus.signal_unsubscribe(sid)
+            return 2, {"_error": str(e)}
+
+        timed_out = {"v": False}
+
+        def on_timeout() -> bool:
+            timed_out["v"] = True
+            loop.quit()
+            return False
+
+        tid = GLib.timeout_add_seconds(timeout_s, on_timeout)
+        loop.run()
+        GLib.source_remove(tid)
+        for sid in subs:
+            bus.signal_unsubscribe(sid)
+        if timed_out["v"]:
+            return 2, {"_error": "Hết thời gian chờ chọn màn hình Wayland."}
+        return result["code"], result["data"]
+
+    def open_portal_session(use_restore_token: bool) -> tuple[bool, str, dict]:
+        tok1 = f"ms_c_{uuid.uuid4().hex[:10]}"
+        ses_tok = f"ms_s_{uuid.uuid4().hex[:10]}"
+        code, data = portal_request(
+            "CreateSession",
+            GLib.Variant(
+                "(a{sv})",
+                ({
+                    "handle_token": GLib.Variant("s", tok1),
+                    "session_handle_token": GLib.Variant("s", ses_tok),
+                },),
+            ),
+            tok1,
+            timeout_s=20,
+        )
+        if code != 0 or not data.get("session_handle"):
+            return False, data.get("_error") or f"CreateSession lỗi (code={code})", {}
+        session_handle = str(data["session_handle"])
+
+        sel_opts: dict = {
+            "handle_token": GLib.Variant("s", (tok2 := f"ms_sel_{uuid.uuid4().hex[:10]}")),
+            "types": GLib.Variant("u", 1 | 2),  # MONITOR | WINDOW
+            "multiple": GLib.Variant("b", False),
+            "cursor_mode": GLib.Variant("u", 2),  # Embedded cursor
+        }
+        if portal_version >= 4:
+            sel_opts["persist_mode"] = GLib.Variant("u", 2)  # Persistent across runs
+            if use_restore_token:
+                saved = _read_screencast_token()
+                if saved:
+                    sel_opts["restore_token"] = GLib.Variant("s", saved)
+
+        code, data = portal_request(
+            "SelectSources",
+            GLib.Variant("(oa{sv})", (session_handle, sel_opts)),
+            tok2,
+            timeout_s=20,
+        )
+        if code != 0:
+            sel_opts.pop("cursor_mode", None)
+            tok2b = f"ms_sel_{uuid.uuid4().hex[:10]}"
+            sel_opts["handle_token"] = GLib.Variant("s", tok2b)
+            code, data = portal_request(
+                "SelectSources",
+                GLib.Variant("(oa{sv})", (session_handle, sel_opts)),
+                tok2b,
+                timeout_s=20,
+            )
+            if code != 0:
+                try:
+                    bus.call_sync(portal_dest, session_handle, "org.freedesktop.portal.Session", "Close", None, None, Gio.DBusCallFlags.NONE, 2000, None)
+                except Exception:
+                    pass
+                return False, data.get("_error") or f"SelectSources lỗi (code={code})", {}
+
+        tok3 = f"ms_st_{uuid.uuid4().hex[:10]}"
+        code, data = portal_request(
+            "Start",
+            GLib.Variant("(osa{sv})", (session_handle, "", {"handle_token": GLib.Variant("s", tok3)})),
+            tok3,
+            timeout_s=120,
+        )
+        if code == 1:
+            try:
+                bus.call_sync(portal_dest, session_handle, "org.freedesktop.portal.Session", "Close", None, None, Gio.DBusCallFlags.NONE, 2000, None)
+            except Exception:
+                pass
+            return False, "CANCELLED", {}
+        if code != 0 or not data.get("streams"):
+            try:
+                bus.call_sync(portal_dest, session_handle, "org.freedesktop.portal.Session", "Close", None, None, Gio.DBusCallFlags.NONE, 2000, None)
+            except Exception:
+                pass
+            return False, data.get("_error") or f"Start lỗi (code={code})", {}
+
+        new_tok = data.get("restore_token")
+        if new_tok:
+            _save_screencast_token(str(new_tok))
+        data["_session_handle"] = session_handle
+        return True, "", data
+
+    had_token = bool(_read_screencast_token())
+    ok, err, start_data = open_portal_session(use_restore_token=True)
+    if not ok and err != "CANCELLED" and had_token:
+        _clear_screencast_token()
+        ok, err, start_data = open_portal_session(use_restore_token=False)
+    if not ok:
+        emit({"event": "error", "msg": "Đã hủy chọn màn hình Wayland." if err == "CANCELLED" else err})
+        return
+
+    session_handle = str(start_data["_session_handle"])
+    streams = list(start_data["streams"])
+    node_id, props = streams[0]
+    node_id = int(node_id)
+    props = dict(props) if isinstance(props, dict) else {}
+
+    try:
+        pw_res, fd_list = bus.call_with_unix_fd_list_sync(
+            portal_dest,
+            portal_path,
+            iface,
+            "OpenPipeWireRemote",
+            GLib.Variant("(oa{sv})", (session_handle, {})),
+            GLib.VariantType("(h)"),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+            None,
+        )
+        fd_idx = int(pw_res.unpack()[0])
+        pw_fd = fd_list.get(fd_idx)
+    except Exception as e:
+        emit({"event": "error", "msg": f"OpenPipeWireRemote lỗi: {e}"})
+        try:
+            bus.call_sync(portal_dest, session_handle, "org.freedesktop.portal.Session", "Close", None, None, Gio.DBusCallFlags.NONE, 2000, None)
+        except Exception:
+            pass
+        return
+
+    src_type = int(props.get("source_type", 1))
+    pos = props.get("position", (0, 0))
+    sz = props.get("size", (0, 0))
+    stream_x = int(pos[0]) if isinstance(pos, (tuple, list)) and len(pos) >= 2 else 0
+    stream_y = int(pos[1]) if isinstance(pos, (tuple, list)) and len(pos) >= 2 else 0
+    stream_w = int(sz[0]) if isinstance(sz, (tuple, list)) and len(sz) >= 2 else 0
+    stream_h = int(sz[1]) if isinstance(sz, (tuple, list)) and len(sz) >= 2 else 0
+
+    def compute_crop() -> tuple[int, int, int, int]:
+        if src_type != 1 or stream_w <= 0 or stream_h <= 0:
+            return (0, 0, 0, 0)
+        sx = stream_w / float(screen_w) if screen_w > 0 and abs(stream_w - screen_w) > 2 else 1.0
+        sy = stream_h / float(screen_h) if screen_h > 0 and abs(stream_h - screen_h) > 2 else 1.0
+        rel_x = x - stream_x if sx == 1.0 else x
+        rel_y = y - stream_y if sy == 1.0 else y
+        left = max(0, int(round(rel_x * sx)))
+        top = max(0, int(round(rel_y * sy)))
+        crop_w = max(2, int(round(w * sx)))
+        crop_h = max(2, int(round(h * sy)))
+        if left >= stream_w - 2 or top >= stream_h - 2:
+            return (0, 0, 0, 0)
+        right = max(0, stream_w - (left + crop_w))
+        bottom = max(0, stream_h - (top + crop_h))
+        out_w = stream_w - left - right
+        out_h = stream_h - top - bottom
+        if out_w % 2 == 1:
+            if right > 0:
+                right -= 1
+            else:
+                left += 1
+        if out_h % 2 == 1:
+            if bottom > 0:
+                bottom -= 1
+            else:
+                top += 1
+        if left + right >= stream_w - 2 or top + bottom >= stream_h - 2:
+            return (0, 0, 0, 0)
+        return (left, top, right, bottom)
+
+    crop_l, crop_t, crop_r, crop_b = compute_crop()
+
+    def build_gst_pipeline(out_path: str, audio_source: str) -> tuple[Gst.Pipeline | None, str]:
+        if Gst.ElementFactory.find("vp8enc") is not None:
+            venc = (
+                "vp8enc deadline=1 cpu-used=8 threads=4 target-bitrate=3500000 "
+                f"keyframe-max-dist={max(15, fps)} end-usage=vbr"
+            )
+        elif Gst.ElementFactory.find("x264enc") is not None:
+            venc = f"x264enc tune=zerolatency speed-preset=ultrafast key-int-max={max(15, fps)}"
+        elif Gst.ElementFactory.find("openh264enc") is not None:
+            venc = "openh264enc bitrate=3500000"
+        else:
+            return None, "Không tìm thấy bộ mã hóa video GStreamer (vp8enc/x264enc/openh264enc)."
+
+        crop_part = ""
+        if any((crop_l, crop_t, crop_r, crop_b)) and Gst.ElementFactory.find("videocrop") is not None:
+            crop_part = (
+                f" ! videocrop left={crop_l} top={crop_t} right={crop_r} bottom={crop_b}"
+            )
+
+        safe_out = out_path.replace("\\", "\\\\").replace('"', '\\"')
+        parts = [
+            f"pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=1000",
+            " ! queue max-size-buffers=0 max-size-time=0 max-size-bytes=0",
+            crop_part,
+            " ! videoconvert",
+            f" ! videorate ! video/x-raw,framerate={max(1, fps)}/1,format=I420",
+            f" ! {venc}",
+            " ! queue",
+            f' ! matroskamux name=mux ! filesink location="{safe_out}"',
+        ]
+
+        if audio_source:
+            aenc = ""
+            if Gst.ElementFactory.find("opusenc") is not None:
+                aenc = "opusenc bitrate=128000"
+            elif Gst.ElementFactory.find("vorbisenc") is not None:
+                aenc = "vorbisenc"
+            if aenc and Gst.ElementFactory.find("pulsesrc") is not None:
+                if audio_source == "__ANULL__":
+                    asrc = "audiotestsrc is-live=true wave=silence"
+                else:
+                    safe_src = audio_source.replace("\\", "\\\\").replace('"', '\\"')
+                    asrc = f'pulsesrc device="{safe_src}"'
+                parts.append(
+                    f" {asrc} ! audioconvert ! audioresample ! {aenc} ! queue ! mux."
+                )
+
+        desc = "".join(parts)
+        try:
+            pipe = Gst.parse_launch(desc)
+            return pipe, ""
+        except Exception as e:
+            return None, f"Lỗi tạo GStreamer pipeline: {e}"
+
+    emit({
+        "event": "portal_ready",
+        "node_id": node_id,
+        "src_type": src_type,
+        "stream_w": stream_w,
+        "stream_h": stream_h,
+        "crop": [crop_l, crop_t, crop_r, crop_b],
+    })
+
+    current_pipe = None
+    current_out = ""
+
+    def stop_current_pipe() -> tuple[str, int]:
+        nonlocal current_pipe, current_out
+        pipe = current_pipe
+        out_file = current_out
+        current_pipe = None
+        current_out = ""
+        if pipe is not None:
+            try:
+                pipe.send_event(Gst.Event.new_eos())
+                gst_bus = pipe.get_bus()
+                if gst_bus is not None:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        msg = gst_bus.timed_pop_filtered(
+                            200 * Gst.MSECOND,
+                            Gst.MessageType.EOS | Gst.MessageType.ERROR,
+                        )
+                        if msg is not None:
+                            break
+            except Exception:
+                pass
+            try:
+                pipe.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+        size = os.path.getsize(out_file) if out_file and os.path.exists(out_file) else 0
+        return out_file, size
+
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception:
+                continue
+            cmd = req.get("cmd", "")
+            if cmd == "start":
+                if current_pipe is not None:
+                    stop_current_pipe()
+                out_path = str(req.get("out", ""))
+                audio_source = str(req.get("audio_source", ""))
+                pipe, err_msg = build_gst_pipeline(out_path, audio_source)
+                if pipe is None:
+                    emit({"event": "error", "msg": err_msg})
+                    continue
+                ret = pipe.set_state(Gst.State.PLAYING)
+                if ret == Gst.StateChangeReturn.FAILURE:
+                    pipe.set_state(Gst.State.NULL)
+                    emit({"event": "error", "msg": "Không khởi động được GStreamer PLAYING."})
+                    continue
+                current_pipe = pipe
+                current_out = out_path
+                emit({"event": "started", "out": out_path})
+            elif cmd == "stop":
+                out_file, size = stop_current_pipe()
+                emit({"event": "stopped", "path": out_file, "size": size})
+            elif cmd == "quit":
+                stop_current_pipe()
+                break
+    finally:
+        if current_pipe is not None:
+            stop_current_pipe()
+        try:
+            os.close(pw_fd)
+        except OSError:
+            pass
+        try:
+            bus.call_sync(
+                portal_dest,
+                session_handle,
+                "org.freedesktop.portal.Session",
+                "Close",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+        except Exception:
+            pass
+        emit({"event": "bye"})
+
+
+if __name__ == "__main__" and "--wayland-portal-recorder" in sys.argv:
+    _idx = sys.argv.index("--wayland-portal-recorder")
+    _vals = [int(v) for v in sys.argv[_idx + 1 : _idx + 8]]
+    run_wayland_portal_recorder(
+        _vals[0],
+        _vals[1],
+        _vals[2],
+        _vals[3],
+        _vals[4],
+        _vals[5] if len(_vals) > 5 else 0,
+        _vals[6] if len(_vals) > 6 else 0,
+    )
+    sys.exit(0)
 
 # On Linux Wayland sessions with XWayland available, prefer xcb so fullscreen
 # multi-monitor geometry, global cursor coords, and window activation work reliably.
@@ -60,28 +561,40 @@ from PyQt5.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
+    QRegion,
 )
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QFileDialog,
+    QHBoxLayout,
     QLabel,
     QMenu,
     QPlainTextEdit,
+    QPushButton,
     QSystemTrayIcon,
     QWidget,
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.3.0"
 _USER_TAG = re.sub(r"[^A-Za-z0-9_]", "_", getpass.getuser() or "user")
 LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_instance_{_USER_TAG}.lock")
 TRAY_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_tray_{_USER_TAG}.lock")
+REC_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_rec_{_USER_TAG}.lock")
 IPC_SERVER_NAME = f"mausshot_ipc_{_USER_TAG}"
 SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
+SAVE_VIDEO_DIR = os.path.expanduser("~/Videos/MausShot")
 RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(RESOURCE_DIR, "mausshot.svg")
+
+RECORD_FPS_OPTIONS = [15, 30, 60]
+RECORD_AUDIO_LABELS = {
+    "none": "Tắt âm",
+    "system": "Hệ thống",
+    "mic": "Mic",
+}
 
 COLORS = [
     ("Đỏ", QColor(244, 67, 54)),
@@ -534,6 +1047,13 @@ def draw_vector_icon(painter: QPainter, icon_id: str, cx: float, cy: float, colo
         painter.drawLine(QPointF(cx - 6, cy + 3), QPointF(cx - 6, cy + 6))
         painter.drawLine(QPointF(cx - 6, cy + 6), QPointF(cx + 6, cy + 6))
         painter.drawLine(QPointF(cx + 6, cy + 6), QPointF(cx + 6, cy + 3))
+    elif icon_id == "record":
+        painter.setPen(QPen(QColor(248, 113, 113), 1.6))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(QPointF(cx, cy), 6.2, 6.2)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(239, 68, 68))
+        painter.drawEllipse(QPointF(cx, cy), 3.6, 3.6)
     elif icon_id == "pin":
         poly = QPolygonF([
             QPointF(cx - 4, cy - 5),
@@ -606,12 +1126,20 @@ class InlineTextEditor(QPlainTextEdit):
 
 
 class MausShotOverlay(QWidget):
-    def __init__(self, full_pixmap: QPixmap, vgeom: QRect, monitors: list[QRect], on_done=None):
+    def __init__(
+        self,
+        full_pixmap: QPixmap,
+        vgeom: QRect,
+        monitors: list[QRect],
+        on_done=None,
+        record_mode: bool = False,
+    ):
         super().__init__()
         self.full_pixmap = full_pixmap
         self.vgeom = vgeom
         self.monitors = monitors  # Relative to overlay (0, 0)
         self.on_done = on_done
+        self.record_mode = record_mode
         self._finished = False
         self.total_w = vgeom.width()
         self.total_h = vgeom.height()
@@ -749,6 +1277,7 @@ class MausShotOverlay(QWidget):
             ("undo", "undo", "Hoàn tác (Ctrl+Z)"),
         ]
         h_actions = [
+            ("record", "record", "Quay video vùng chọn (Ctrl+R)"),
             ("upload", "upload", "Upload & copy link (Ctrl+U)"),
             ("pin", "pin", "Ghim ảnh lên màn hình (Ctrl+P)"),
             ("save_as", "save_as", "Lưu thành... (Ctrl+Shift+S)"),
@@ -888,7 +1417,8 @@ class MausShotOverlay(QWidget):
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(s.adjusted(0.5, 0.5, -0.5, -0.5))
 
-            dash_pen = QPen(QColor(168, 85, 247, 245), 1.2, Qt.DashLine)
+            border_col = QColor(239, 68, 68, 245) if self.record_mode else QColor(168, 85, 247, 245)
+            dash_pen = QPen(border_col, 1.2, Qt.DashLine)
             painter.setPen(dash_pen)
             painter.drawRect(s.adjusted(0.5, 0.5, -0.5, -0.5))
 
@@ -1001,7 +1531,11 @@ class MausShotOverlay(QWidget):
         else:
             painter.fillRect(self.rect(), QColor(0, 0, 0, 115))
             mon = self.monitor_for_point(self.mouse_pos)
-            hint = "Kéo để chọn vùng  ·  Ctrl+A chọn màn hình  ·  Esc hủy"
+            hint = (
+                "Kéo chọn vùng để quay video  ·  Ctrl+A chọn màn hình  ·  Esc hủy"
+                if self.record_mode
+                else "Kéo để chọn vùng  ·  Ctrl+A chọn màn hình  ·  Ctrl+R quay video  ·  Esc hủy"
+            )
             font = QFont("Sans Serif", 10)
             painter.setFont(font)
             fm = QFontMetrics(font)
@@ -1222,6 +1756,8 @@ class MausShotOverlay(QWidget):
             self.update()
         elif tid == "undo":
             self.action_undo()
+        elif tid == "record":
+            self.action_record()
         elif tid == "upload":
             self.action_upload()
         elif tid == "pin":
@@ -1288,8 +1824,19 @@ class MausShotOverlay(QWidget):
             self.action_upload()
             return
 
+        if ctrl and key == Qt.Key_R:
+            if self.has_selection:
+                self.action_record()
+            else:
+                self.record_mode = not self.record_mode
+                self.update()
+            return
+
         if key in (Qt.Key_Return, Qt.Key_Enter) and self.has_selection and self.text_editor is None:
-            self.action_copy()
+            if self.record_mode:
+                self.action_record()
+            else:
+                self.action_copy()
             return
 
         if not ctrl and self.has_selection and self.text_editor is None:
@@ -1401,6 +1948,30 @@ class MausShotOverlay(QWidget):
             notify(APP_NAME, f"Lỗi ghim ảnh: {e}")
         self._finish_session()
 
+    def action_record(self) -> None:
+        try:
+            self.commit_inline_text()
+            rect = self.normalized_sel_rect()
+            if not rect:
+                return
+            if not shutil.which("ffmpeg"):
+                self.hide_overlay()
+                notify(APP_NAME, "Chưa cài ffmpeg. Cài nhanh: sudo apt install -y ffmpeg")
+                self._finish_session()
+                return
+            gx = self.vgeom.x() + rect.x()
+            gy = self.vgeom.y() + rect.y()
+            gw = max(2, rect.width() - (rect.width() % 2))
+            gh = max(2, rect.height() - (rect.height() % 2))
+            self.hide_overlay()
+            spawn_detached(
+                self_command("--record-region", str(gx), str(gy), str(gw), str(gh))
+            )
+        except Exception as e:
+            self.hide_overlay()
+            notify(APP_NAME, f"Lỗi mở quay video: {e}")
+        self._finish_session()
+
     def action_upload(self) -> None:
         try:
             pm = self.render_cropped_pixmap()
@@ -1415,6 +1986,1075 @@ class MausShotOverlay(QWidget):
             self.hide_overlay()
             notify(APP_NAME, f"Lỗi upload ảnh: {e}")
         self._finish_session()
+
+
+def copy_text_linux(text: str) -> None:
+    if is_wayland() and shutil.which("wl-copy"):
+        try:
+            proc = subprocess.Popen(
+                ["wl-copy"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            if proc.stdin is not None:
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+            proc.wait(timeout=2)
+            return
+        except Exception:
+            pass
+    spawn_detached(self_command("--serve-text", text))
+
+
+def open_path_with_default(path: str) -> None:
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        notify(APP_NAME, f"Không mở được {path}: {e}")
+
+
+def find_ffmpeg() -> str | None:
+    """Return a working ffmpeg binary, preferring /usr/bin/ffmpeg if PATH copy lacks x11grab/libx264."""
+    candidates: list[str] = []
+    on_path = shutil.which("ffmpeg")
+    if on_path:
+        candidates.append(on_path)
+    if sys.platform.startswith("linux") and os.path.exists("/usr/bin/ffmpeg"):
+        if "/usr/bin/ffmpeg" not in candidates:
+            candidates.append("/usr/bin/ffmpeg")
+    if not candidates:
+        return None
+    if not sys.platform.startswith("linux") or len(candidates) == 1:
+        return candidates[0]
+    for cand in candidates:
+        try:
+            devs = subprocess.run(
+                [cand, "-hide_banner", "-devices"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+            ).stdout
+            encs = subprocess.run(
+                [cand, "-hide_banner", "-encoders"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+            ).stdout
+            if "x11grab" in devs and "libx264" in encs:
+                return cand
+        except Exception:
+            continue
+    return candidates[0]
+
+
+def find_gi_python() -> str | None:
+    """Return a Python interpreter that can import gi + Gst 1.0 (system python3 preferred)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    check_code = (
+        "import gi; gi.require_version('Gst', '1.0'); "
+        "from gi.repository import Gst, Gio, GLib; print('OK')"
+    )
+    candidates: list[str] = []
+    if not getattr(sys, "frozen", False):
+        candidates.append(sys.executable)
+    for p in ("/usr/bin/python3", shutil.which("python3") or ""):
+        if p and os.path.exists(p) and p not in candidates:
+            candidates.append(p)
+    for py in candidates:
+        try:
+            res = subprocess.run(
+                [py, "-c", check_code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3.0,
+            )
+            if res.returncode == 0 and "OK" in res.stdout:
+                return py
+        except Exception:
+            continue
+    return None
+
+
+def is_gnome_wayland() -> bool:
+    if not is_wayland():
+        return False
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    return "GNOME" in desktop or "UBUNTU" in desktop
+
+
+def detect_pulse_audio_sources() -> dict[str, str]:
+    """Return available PulseAudio/PipeWire sources keyed by 'system' and 'mic'."""
+    result: dict[str, str] = {}
+    ffmpeg_bin = find_ffmpeg()
+    if not sys.platform.startswith("linux") or not ffmpeg_bin:
+        return result
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-sources", "pulse"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=2.5,
+        )
+        in_section = False
+        sys_default = ""
+        sys_fallback = ""
+        mic_default = ""
+        mic_fallback = ""
+        for raw in proc.stdout.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.lower().startswith("auto-detected sources"):
+                in_section = True
+                continue
+            if line.lower().startswith("cannot list"):
+                break
+            if not in_section:
+                continue
+            is_def = line.startswith("*")
+            if is_def:
+                line = line[1:].strip()
+            src_name = line.split()[0] if line else ""
+            if not src_name or not re.match(r"^[A-Za-z0-9_.\-:@]+$", src_name):
+                continue
+            if ".monitor" in src_name:
+                if is_def:
+                    sys_default = src_name
+                elif not sys_fallback:
+                    sys_fallback = src_name
+            else:
+                if is_def:
+                    mic_default = src_name
+                elif not mic_fallback:
+                    mic_fallback = src_name
+        if sys_default or sys_fallback:
+            result["system"] = sys_default or sys_fallback
+        if mic_default or mic_fallback:
+            result["mic"] = mic_default or mic_fallback
+    except Exception:
+        pass
+    return result
+
+
+class ScreenRecorderEngine:
+    """Segment-based recorder (ffmpeg x11grab on X11, ScreenCast Portal+PipeWire+GStreamer on Wayland)."""
+
+    def __init__(self):
+        self.temp_dir = ""
+        self.segments: list[str] = []
+        self.segment_has_audio: bool | None = None
+        self.current_proc: subprocess.Popen | None = None
+        self.portal_proc: subprocess.Popen | None = None
+        self.portal_ready = False
+        self.portal_crop_notice = ""
+        self.backend = "wayland_portal" if (is_wayland() and find_gi_python()) else "ffmpeg"
+        self.current_seg = ""
+        self.log_file = None
+        self.log_path = ""
+        self.last_error = ""
+        self.ffmpeg_bin = find_ffmpeg() or "ffmpeg"
+
+    def _ensure_temp_dir(self) -> None:
+        if not self.temp_dir or not os.path.isdir(self.temp_dir):
+            self.temp_dir = tempfile.mkdtemp(prefix="mausshot_rec_")
+            self.log_path = os.path.join(self.temp_dir, "ffmpeg.log")
+
+    def build_segment_command(
+        self,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        fps: int,
+        audio_mode: str,
+        out_seg: str,
+        fmt: str = "mp4",
+        bounds: QRect | None = None,
+    ) -> tuple[list[str], str, bool]:
+        """Build the ffmpeg command for one segment; returns (cmd, warning_note, has_audio)."""
+        gx = max(0, int(x))
+        gy = max(0, int(y))
+        gw = max(2, int(w))
+        gh = max(2, int(h))
+        if bounds is not None and not bounds.isEmpty() and sys.platform.startswith("linux"):
+            max_w = max(2, bounds.width() - gx)
+            max_h = max(2, bounds.height() - gy)
+            gw = min(gw, max_w)
+            gh = min(gh, max_h)
+        even_w = max(2, gw - (gw % 2))
+        even_h = max(2, gh - (gh % 2))
+        fps = max(1, int(fps))
+        warning = ""
+
+        cmd = [self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning"]
+        if sys.platform == "win32":
+            cmd += [
+                "-thread_queue_size", "1024",
+                "-f", "gdigrab",
+                "-framerate", str(fps),
+                "-draw_mouse", "1",
+                "-offset_x", str(int(x)),
+                "-offset_y", str(int(y)),
+                "-video_size", f"{even_w}x{even_h}",
+                "-i", "desktop",
+            ]
+        elif sys.platform == "darwin":
+            cmd += [
+                "-f", "avfoundation",
+                "-framerate", str(fps),
+                "-capture_cursor", "1",
+                "-i", "1:none",
+            ]
+            warning = "macOS hiện quay qua avfoundation mặc định."
+        else:
+            disp = os.environ.get("DISPLAY") or ":0"
+            cmd += [
+                "-thread_queue_size", "1024",
+                "-f", "x11grab",
+                "-framerate", str(fps),
+                "-draw_mouse", "1",
+                "-video_size", f"{even_w}x{even_h}",
+                "-i", f"{disp}+{gx},{gy}",
+            ]
+
+        has_audio = False
+        need_audio_match = self.segment_has_audio is True
+        if fmt == "mp4" and sys.platform.startswith("linux") and (audio_mode in ("system", "mic") or need_audio_match):
+            sources = detect_pulse_audio_sources()
+            src = sources.get(audio_mode, "") if audio_mode in ("system", "mic") else ""
+            if src:
+                cmd += [
+                    "-thread_queue_size", "1024",
+                    "-f", "pulse",
+                    "-i", src,
+                ]
+                has_audio = True
+            elif need_audio_match:
+                cmd += [
+                    "-f", "lavfi",
+                    "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                ]
+                has_audio = True
+                warning = "Mất nguồn âm thanh khi tiếp tục — chèn im lặng để giữ đồng bộ video."
+            elif audio_mode in ("system", "mic"):
+                label = "micro" if audio_mode == "mic" else "âm thanh hệ thống"
+                warning = f"Không tìm thấy {label}, quay không tiếng."
+
+        if has_audio:
+            cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+        cmd += [
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "21",
+            "-pix_fmt", "yuv420p",
+        ]
+        if has_audio:
+            cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+        cmd.append(out_seg)
+        return cmd, warning, has_audio
+
+    def _ensure_portal_helper(self, x: int, y: int, w: int, h: int, fps: int) -> tuple[bool, str]:
+        import json
+
+        if self.portal_proc is not None and self.portal_proc.poll() is None and self.portal_ready:
+            return True, ""
+        gi_py = find_gi_python()
+        if not gi_py:
+            return False, "Không tìm thấy python3-gi / GStreamer để quay native Wayland."
+        app = QApplication.instance()
+        vgeom = app.primaryScreen().virtualGeometry() if (app and app.primaryScreen()) else QRect(0, 0, 0, 0)
+        cmd = [
+            gi_py,
+            os.path.abspath(__file__),
+            "--wayland-portal-recorder",
+            str(int(x)), str(int(y)), str(int(w)), str(int(h)), str(int(fps)),
+            str(vgeom.width()), str(vgeom.height()),
+        ]
+        try:
+            self._ensure_temp_dir()
+            self.log_file = open(self.log_path, "ab")
+            self.portal_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self.log_file,
+                text=True,
+                bufsize=1,
+            )
+            if self.portal_proc.stdout is None:
+                return False, "Không mở được kênh giao tiếp với portal recorder."
+            line = self.portal_proc.stdout.readline().strip()
+            if not line:
+                return False, self.read_log_tail() or "Portal recorder dừng đột ngột."
+            ev = json.loads(line)
+            if ev.get("event") != "portal_ready":
+                self._stop_portal_helper()
+                return False, ev.get("msg") or "Không khởi tạo được ScreenCast Portal."
+            self.portal_ready = True
+            if ev.get("src_type") == 2:
+                self.portal_crop_notice = "Đang quay toàn bộ cửa sổ đã chọn."
+            elif ev.get("crop") == [0, 0, 0, 0] and ev.get("stream_w", 0) > 0:
+                self.portal_crop_notice = "Đang quay toàn màn hình đã chia sẻ."
+            return True, self.portal_crop_notice
+        except Exception as e:
+            self._stop_portal_helper()
+            return False, str(e)
+
+    def _portal_send(self, payload: dict) -> dict:
+        import json
+
+        proc = self.portal_proc
+        if proc is None or proc.poll() is not None or proc.stdin is None or proc.stdout is None:
+            return {"event": "error", "msg": "Portal recorder không còn chạy."}
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline().strip()
+        if not line:
+            return {"event": "error", "msg": self.read_log_tail() or "Mất kết nối với portal recorder."}
+        try:
+            return json.loads(line)
+        except Exception:
+            return {"event": "error", "msg": f"Phản hồi không hợp lệ: {line[:120]}"}
+
+    def _stop_portal_helper(self) -> None:
+        proc = self.portal_proc
+        self.portal_proc = None
+        self.portal_ready = False
+        if proc is not None:
+            try:
+                if proc.poll() is None and proc.stdin is not None:
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        self._close_log()
+
+    def start_segment(
+        self,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        fmt: str,
+        fps: int,
+        audio_mode: str,
+    ) -> tuple[bool, str]:
+        self._ensure_temp_dir()
+        seg_path = os.path.join(self.temp_dir, f"seg_{len(self.segments) + 1:03d}.mkv")
+
+        if self.backend == "wayland_portal":
+            ok, p_warn = self._ensure_portal_helper(x, y, w, h, fps)
+            if not ok:
+                return False, p_warn
+            audio_src = ""
+            has_audio = False
+            warning = p_warn
+            need_audio_match = self.segment_has_audio is True
+            if fmt == "mp4" and (audio_mode in ("system", "mic") or need_audio_match):
+                sources = detect_pulse_audio_sources()
+                src = sources.get(audio_mode, "") if audio_mode in ("system", "mic") else ""
+                if src:
+                    audio_src = src
+                    has_audio = True
+                elif need_audio_match:
+                    audio_src = "__ANULL__"
+                    has_audio = True
+                    warning = "Mất nguồn âm thanh khi tiếp tục — chèn im lặng để giữ đồng bộ video."
+                elif audio_mode in ("system", "mic"):
+                    label = "micro" if audio_mode == "mic" else "âm thanh hệ thống"
+                    warning = f"Không tìm thấy {label}, quay không tiếng."
+            ev = self._portal_send({"cmd": "start", "out": seg_path, "audio_source": audio_src})
+            if ev.get("event") != "started":
+                return False, ev.get("msg") or "Không bắt đầu được quay Wayland."
+            self.current_seg = seg_path
+            if self.segment_has_audio is None:
+                self.segment_has_audio = has_audio
+            return True, warning
+
+        ffmpeg_bin = find_ffmpeg()
+        if not ffmpeg_bin:
+            return False, "Chưa cài ffmpeg (sudo apt install -y ffmpeg)."
+        self.ffmpeg_bin = ffmpeg_bin
+        bounds = None
+        app = QApplication.instance()
+        if app is not None and app.primaryScreen() is not None:
+            bounds = app.primaryScreen().virtualGeometry()
+        cmd, warning, has_audio = self.build_segment_command(
+            x, y, w, h, fps, audio_mode, seg_path, fmt=fmt, bounds=bounds
+        )
+        try:
+            self.log_file = open(self.log_path, "ab")
+            self.current_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=self.log_file,
+                start_new_session=True,
+            )
+            self.current_seg = seg_path
+            time.sleep(0.18)
+            if self.current_proc.poll() is not None:
+                self._close_log()
+                self.current_proc = None
+                err_tail = self.read_log_tail()
+                return False, f"ffmpeg dừng ngay khi bắt đầu: {err_tail or 'kiểm tra DISPLAY/quyền màn hình'}"
+            if self.segment_has_audio is None:
+                self.segment_has_audio = has_audio
+            return True, warning
+        except Exception as e:
+            self._close_log()
+            self.current_proc = None
+            return False, str(e)
+
+    def _close_log(self) -> None:
+        if self.log_file is not None:
+            try:
+                self.log_file.close()
+            except Exception:
+                pass
+            self.log_file = None
+
+    def read_log_tail(self, max_chars: int = 240) -> str:
+        if not self.log_path or not os.path.exists(self.log_path):
+            return ""
+        try:
+            with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
+                data = f.read().strip()
+            return data[-max_chars:] if len(data) > max_chars else data
+        except Exception:
+            return ""
+
+    def stop_segment(self) -> str | None:
+        if self.backend == "wayland_portal":
+            seg = self.current_seg
+            self.current_seg = ""
+            if self.portal_proc is not None and self.portal_proc.poll() is None and seg:
+                ev = self._portal_send({"cmd": "stop"})
+                out_p = str(ev.get("path") or seg)
+                if os.path.exists(out_p) and os.path.getsize(out_p) > 256:
+                    self.segments.append(out_p)
+                    return out_p
+            return None
+
+        proc = self.current_proc
+        seg = self.current_seg
+        self.current_proc = None
+        self.current_seg = ""
+        if proc is not None:
+            try:
+                if proc.poll() is None and proc.stdin is not None:
+                    proc.stdin.write(b"q\n")
+                    proc.stdin.flush()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                self._close_log()
+        if seg and os.path.exists(seg) and os.path.getsize(seg) > 256:
+            self.segments.append(seg)
+            return seg
+        return None
+
+    def is_segment_running(self) -> bool:
+        if self.backend == "wayland_portal":
+            return self.portal_proc is not None and self.portal_proc.poll() is None and bool(self.current_seg)
+        return self.current_proc is not None and self.current_proc.poll() is None
+
+    def finalize(self, fmt: str, fps: int, out_path: str) -> tuple[bool, str]:
+        if self.current_proc is not None or (self.backend == "wayland_portal" and self.current_seg):
+            self.stop_segment()
+        if self.backend == "wayland_portal":
+            self._stop_portal_helper()
+        if not self.segments:
+            return False, self.read_log_tail() or "Không có dữ liệu video được ghi."
+
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        try:
+            if len(self.segments) == 1:
+                merged = self.segments[0]
+            else:
+                merged = os.path.join(self.temp_dir, "merged.mkv")
+                concat_txt = os.path.join(self.temp_dir, "concat.txt")
+                with open(concat_txt, "w", encoding="utf-8") as f:
+                    for seg in self.segments:
+                        escaped = seg.replace("'", "'\\''")
+                        f.write(f"file '{escaped}'\n")
+                res = subprocess.run(
+                    [
+                        self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
+                        "-f", "concat", "-safe", "0", "-i", concat_txt,
+                        "-c", "copy", merged,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=180,
+                )
+                if res.returncode != 0 or not os.path.exists(merged):
+                    return False, (res.stderr or "Lỗi nối đoạn video.").strip()[-240:]
+
+            if fmt == "gif":
+                gif_fps = min(20, max(5, int(fps)))
+                vf = (
+                    f"fps={gif_fps},scale=trunc(iw/2)*2:-1:flags=lanczos,"
+                    f"split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];"
+                    f"[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+                )
+                res = subprocess.run(
+                    [
+                        self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
+                        "-i", merged, "-vf", vf, "-loop", "0", out_path,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=300,
+                )
+            else:
+                if self.backend == "wayland_portal":
+                    cmd_mp4 = [
+                        self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
+                        "-i", merged,
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p",
+                    ]
+                    if self.segment_has_audio:
+                        cmd_mp4 += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+                    cmd_mp4 += ["-movflags", "+faststart", out_path]
+                else:
+                    cmd_mp4 = [
+                        self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
+                        "-i", merged, "-c", "copy", "-movflags", "+faststart", out_path,
+                    ]
+                res = subprocess.run(
+                    cmd_mp4,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=300,
+                )
+
+            if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+                return False, (res.stderr or "Lỗi xuất file video.").strip()[-240:]
+            return True, out_path
+        except Exception as e:
+            return False, str(e)
+
+    def cleanup(self) -> None:
+        if self.current_proc is not None or (self.backend == "wayland_portal" and self.current_seg):
+            self.stop_segment()
+        if self.portal_proc is not None:
+            self._stop_portal_helper()
+        if self.temp_dir and os.path.isdir(self.temp_dir):
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+        self.temp_dir = ""
+        self.segments = []
+        self.segment_has_audio = None
+
+
+class RecordingRegionBorder(QWidget):
+    """Click-through dashed frame drawn strictly outside the recorded rectangle."""
+
+    def __init__(self, target_rect: QRect):
+        super().__init__()
+        self.pad = 3
+        self.target_rect = QRect(target_rect)
+        self.state = "ready"  # ready | recording | paused
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        outer = target_rect.adjusted(-self.pad, -self.pad, self.pad, self.pad)
+        self.setGeometry(outer)
+        self._apply_edge_mask()
+
+    def _apply_edge_mask(self) -> None:
+        w, h, t = self.width(), self.height(), self.pad
+        region = QRegion(0, 0, w, t)
+        region += QRegion(0, h - t, w, t)
+        region += QRegion(0, 0, t, h)
+        region += QRegion(w - t, 0, t, h)
+        self.setMask(region)
+
+    def set_state(self, state: str) -> None:
+        self.state = state
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        if self.state == "recording":
+            col = QColor(239, 68, 68, 250)
+            style = Qt.DashLine
+        elif self.state == "paused":
+            col = QColor(245, 158, 11, 250)
+            style = Qt.SolidLine
+        else:
+            col = QColor(168, 85, 247, 250)
+            style = Qt.DashLine
+        pen = QPen(col, 2.0, style)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+
+class RecordingControlBar(QWidget):
+    """Compact draggable floating control bar placed outside the capture region."""
+
+    export_finished = pyqtSignal(bool, str)
+
+    def __init__(self, target_rect: QRect, auto_start: bool = False):
+        super().__init__()
+        self.target_rect = QRect(target_rect)
+        self.engine = ScreenRecorderEngine()
+        self.border = RecordingRegionBorder(target_rect)
+
+        self.state = "ready"  # ready | recording | paused | exporting | done
+        self.fmt = "mp4"
+        self.fps_idx = 1  # 30 fps
+        self.audio_modes = ["none", "system", "mic"]
+        self.audio_idx = 0
+        self.elapsed_sec = 0.0
+        self._seg_started_at = 0.0
+        self._blink_on = True
+        self.output_path = ""
+        self._drag_offset = QPoint()
+
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setStyleSheet(
+            "QWidget#barInner { background-color: #1c1c24; border: 1px solid rgba(255,255,255,0.20); border-radius: 9px; }"
+            "QLabel { color: #f4f4fa; font-family: 'Sans Serif'; font-size: 12px; font-weight: bold; }"
+            "QPushButton { background: rgba(255,255,255,0.10); color: #f4f4fa; border: none; border-radius: 6px; "
+            "padding: 5px 10px; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.20); }"
+            "QPushButton#btnRec { background: #dc2626; color: white; }"
+            "QPushButton#btnRec:hover { background: #ef4444; }"
+            "QPushButton#btnStop { background: #7c3aed; color: white; }"
+            "QPushButton#btnStop:hover { background: #9333ea; }"
+            "QPushButton#btnClose { color: #f87171; padding: 5px 8px; }"
+            "QPushButton#btnClose:hover { background: rgba(239,68,68,0.24); }"
+        )
+        outer_layout = QHBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        self.inner = QWidget(self)
+        self.inner.setObjectName("barInner")
+        self.inner.setAttribute(Qt.WA_StyledBackground, True)
+        outer_layout.addWidget(self.inner)
+
+        self.layout_box = QHBoxLayout(self.inner)
+        self.layout_box.setContentsMargins(8, 6, 8, 6)
+        self.layout_box.setSpacing(6)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._on_tick)
+        self.export_finished.connect(self._on_export_done)
+
+        self._rebuild_ui()
+        self.border.show()
+        self.show()
+        self._position_outside_region()
+        self.setFocus()
+
+        if is_gnome_wayland() and not find_gi_python():
+            notify(
+                APP_NAME,
+                "Thiếu plugin Wayland Portal/GStreamer để quay native. "
+                "Cài: sudo apt install -y python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-good",
+            )
+
+        if auto_start:
+            QTimer.singleShot(120, self.start_recording)
+
+    def _clear_layout(self) -> None:
+        while self.layout_box.count():
+            item = self.layout_box.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _make_btn(self, label: str, tip: str = "", obj_name: str = "") -> QPushButton:
+        btn = QPushButton(label)
+        btn.setFocusPolicy(Qt.NoFocus)
+        if obj_name:
+            btn.setObjectName(obj_name)
+        if tip:
+            btn.setToolTip(tip)
+        return btn
+
+    def _rebuild_ui(self) -> None:
+        self._clear_layout()
+        if self.state == "ready":
+            btn_rec = self._make_btn("● Quay", "Bắt đầu quay (Enter)", "btnRec")
+            btn_rec.clicked.connect(self.start_recording)
+            self.layout_box.addWidget(btn_rec)
+
+            btn_fmt = self._make_btn(self.fmt.upper(), "Đổi định dạng MP4 / GIF")
+            btn_fmt.clicked.connect(self._toggle_format)
+            self.layout_box.addWidget(btn_fmt)
+
+            btn_fps = self._make_btn(f"{RECORD_FPS_OPTIONS[self.fps_idx]}fps", "Đổi tốc độ khung hình")
+            btn_fps.clicked.connect(self._cycle_fps)
+            self.layout_box.addWidget(btn_fps)
+
+            if self.fmt == "mp4" and sys.platform.startswith("linux"):
+                amode = self.audio_modes[self.audio_idx]
+                btn_audio = self._make_btn(
+                    RECORD_AUDIO_LABELS[amode],
+                    "Chọn nguồn âm thanh (Tắt / Hệ thống / Mic)",
+                )
+                btn_audio.clicked.connect(self._cycle_audio)
+                self.layout_box.addWidget(btn_audio)
+
+            dim = QLabel(f"{self.target_rect.width()}×{self.target_rect.height()}")
+            dim.setStyleSheet("color: rgba(244,244,250,0.65); font-size: 11px; font-weight: normal;")
+            self.layout_box.addWidget(dim)
+
+            btn_close = self._make_btn("✕", "Hủy (Esc)", "btnClose")
+            btn_close.clicked.connect(self.cancel_and_quit)
+            self.layout_box.addWidget(btn_close)
+
+        elif self.state in ("recording", "paused"):
+            self.lbl_status = QLabel()
+            self.lbl_status.setMinimumWidth(68)
+            self._update_timer_label()
+            self.layout_box.addWidget(self.lbl_status)
+
+            btn_pause = self._make_btn(
+                "▶ Tiếp" if self.state == "paused" else "⏸ Tạm dừng",
+                "Tạm dừng / tiếp tục quay",
+            )
+            btn_pause.clicked.connect(self.toggle_pause)
+            self.layout_box.addWidget(btn_pause)
+
+            btn_stop = self._make_btn("■ Dừng", "Dừng & lưu video (Enter)", "btnStop")
+            btn_stop.clicked.connect(self.stop_and_save)
+            self.layout_box.addWidget(btn_stop)
+
+            btn_cancel = self._make_btn("✕", "Hủy & xóa bản quay", "btnClose")
+            btn_cancel.clicked.connect(self.cancel_and_quit)
+            self.layout_box.addWidget(btn_cancel)
+
+        elif self.state == "exporting":
+            lbl = QLabel(f"Đang xuất {self.fmt.upper()}...")
+            lbl.setStyleSheet("color: #c084fc;")
+            self.layout_box.addWidget(lbl)
+
+        elif self.state == "done":
+            size_mb = 0.0
+            try:
+                size_mb = os.path.getsize(self.output_path) / (1024 * 1024)
+            except OSError:
+                pass
+            lbl = QLabel(f"Đã lưu ({size_mb:.1f} MB)")
+            lbl.setStyleSheet("color: #4ade80;")
+            self.layout_box.addWidget(lbl)
+
+            btn_open = self._make_btn("Mở")
+            btn_open.clicked.connect(lambda: open_path_with_default(self.output_path))
+            self.layout_box.addWidget(btn_open)
+
+            btn_dir = self._make_btn("Thư mục")
+            btn_dir.clicked.connect(lambda: open_path_with_default(os.path.dirname(self.output_path)))
+            self.layout_box.addWidget(btn_dir)
+
+            btn_copy = self._make_btn("Copy path")
+            btn_copy.clicked.connect(self._copy_output_path)
+            self.layout_box.addWidget(btn_copy)
+
+            btn_up = self._make_btn("Upload")
+            btn_up.clicked.connect(self._upload_output)
+            self.layout_box.addWidget(btn_up)
+
+            btn_close = self._make_btn("✕", "Đóng (Esc)", "btnClose")
+            btn_close.clicked.connect(self.close_all)
+            self.layout_box.addWidget(btn_close)
+
+        self.layout_box.invalidate()
+        self.layout_box.activate()
+        self.inner.adjustSize()
+        self.adjustSize()
+        self._position_outside_region()
+        self.inner.update()
+        self.update()
+
+    def _position_outside_region(self) -> None:
+        app = QApplication.instance()
+        screen = app.screenAt(self.target_rect.center()) if app else None
+        if screen is None and app is not None:
+            screen = app.primaryScreen()
+        sgeom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        bw, bh = max(120, self.width()), max(36, self.height())
+        x = int(clamp(self.target_rect.right() - bw + 4, sgeom.left() + 6, sgeom.right() - bw - 6))
+        y = self.target_rect.bottom() + 10
+        if y + bh > sgeom.bottom() - 6:
+            y = self.target_rect.top() - bh - 10
+        if y < sgeom.top() + 6:
+            y = int(clamp(sgeom.bottom() - bh - 16, sgeom.top() + 6, sgeom.bottom() - bh - 6))
+        self.move(x, y)
+
+    def _toggle_format(self) -> None:
+        self.fmt = "gif" if self.fmt == "mp4" else "mp4"
+        if self.fmt == "gif":
+            self.fps_idx = 0  # 15 fps default for crisp lightweight GIF
+        else:
+            self.fps_idx = 1  # 30 fps default for MP4
+        self._rebuild_ui()
+
+    def _cycle_fps(self) -> None:
+        self.fps_idx = (self.fps_idx + 1) % len(RECORD_FPS_OPTIONS)
+        self._rebuild_ui()
+
+    def _cycle_audio(self) -> None:
+        self.audio_idx = (self.audio_idx + 1) % len(self.audio_modes)
+        self._rebuild_ui()
+
+    def _update_timer_label(self) -> None:
+        if not hasattr(self, "lbl_status"):
+            return
+        total = self.elapsed_sec
+        if self.state == "recording":
+            total += max(0.0, time.monotonic() - self._seg_started_at)
+        secs = int(total)
+        mins, rem = divmod(secs, 60)
+        hrs, mins = divmod(mins, 60)
+        ts = f"{hrs:02d}:{mins:02d}:{rem:02d}" if hrs else f"{mins:02d}:{rem:02d}"
+        if self.state == "paused":
+            self.lbl_status.setText(f"⏸ {ts}")
+            self.lbl_status.setStyleSheet("color: #fbbf24; font-weight: bold;")
+        else:
+            dot = "●" if self._blink_on else "○"
+            self.lbl_status.setText(f"{dot} {ts}")
+            self.lbl_status.setStyleSheet("color: #f87171; font-weight: bold;")
+
+    def _on_tick(self) -> None:
+        if self.state == "recording":
+            if not self.engine.is_segment_running():
+                self.timer.stop()
+                err = self.engine.read_log_tail()
+                notify(APP_NAME, f"Quay video bị ngắt: {err or 'ffmpeg dừng đột ngột'}")
+                if self.engine.segments:
+                    self.stop_and_save()
+                else:
+                    self.cancel_and_quit()
+                return
+            self._blink_on = not self._blink_on
+            self._update_timer_label()
+
+    def start_recording(self) -> None:
+        if self.state != "ready":
+            return
+        fps = RECORD_FPS_OPTIONS[self.fps_idx]
+        audio_mode = self.audio_modes[self.audio_idx] if self.fmt == "mp4" else "none"
+        ok, msg = self.engine.start_segment(
+            self.target_rect.x(),
+            self.target_rect.y(),
+            self.target_rect.width(),
+            self.target_rect.height(),
+            self.fmt,
+            fps,
+            audio_mode,
+        )
+        if not ok:
+            notify(APP_NAME, f"Không thể quay video: {msg}")
+            self.cancel_and_quit()
+            return
+        if msg:
+            notify(APP_NAME, msg)
+        self.state = "recording"
+        self.elapsed_sec = 0.0
+        self._seg_started_at = time.monotonic()
+        self._blink_on = True
+        self.border.set_state("recording")
+        self._rebuild_ui()
+        self.timer.start(500)
+
+    def toggle_pause(self) -> None:
+        if self.state == "recording":
+            self.timer.stop()
+            self.elapsed_sec += max(0.0, time.monotonic() - self._seg_started_at)
+            self.engine.stop_segment()
+            self.state = "paused"
+            self.border.set_state("paused")
+            self._rebuild_ui()
+        elif self.state == "paused":
+            fps = RECORD_FPS_OPTIONS[self.fps_idx]
+            audio_mode = self.audio_modes[self.audio_idx] if self.fmt == "mp4" else "none"
+            ok, msg = self.engine.start_segment(
+                self.target_rect.x(),
+                self.target_rect.y(),
+                self.target_rect.width(),
+                self.target_rect.height(),
+                self.fmt,
+                fps,
+                audio_mode,
+            )
+            if not ok:
+                notify(APP_NAME, f"Không thể tiếp tục quay: {msg}")
+                self.stop_and_save()
+                return
+            if msg:
+                notify(APP_NAME, msg)
+            self.state = "recording"
+            self._seg_started_at = time.monotonic()
+            self._blink_on = True
+            self.border.set_state("recording")
+            self._rebuild_ui()
+            self.timer.start(500)
+
+    def stop_and_save(self) -> None:
+        if self.state not in ("recording", "paused"):
+            return
+        self.timer.stop()
+        if self.state == "recording":
+            self.elapsed_sec += max(0.0, time.monotonic() - self._seg_started_at)
+            self.engine.stop_segment()
+        self.state = "exporting"
+        self.border.hide()
+        self._rebuild_ui()
+
+        os.makedirs(SAVE_VIDEO_DIR, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        ext = "gif" if self.fmt == "gif" else "mp4"
+        out_path = os.path.join(SAVE_VIDEO_DIR, f"Record_{ts}.{ext}")
+        fps = RECORD_FPS_OPTIONS[self.fps_idx]
+
+        def worker() -> None:
+            ok, result = self.engine.finalize(self.fmt, fps, out_path)
+            self.export_finished.emit(ok, result)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_export_done(self, ok: bool, result: str) -> None:
+        self.engine.cleanup()
+        if not ok:
+            notify(APP_NAME, f"Lỗi xuất video: {result}")
+            self.close_all()
+            return
+        self.output_path = result
+        self.state = "done"
+        self._rebuild_ui()
+        notify(APP_NAME, f"Đã lưu video: {result}")
+
+    def _copy_output_path(self) -> None:
+        if not self.output_path:
+            return
+        if sys.platform.startswith("linux"):
+            copy_text_linux(self.output_path)
+        else:
+            QApplication.clipboard().setText(self.output_path)
+        notify(APP_NAME, "Đã copy đường dẫn video")
+
+    def _upload_output(self) -> None:
+        if not self.output_path or not os.path.exists(self.output_path):
+            return
+        spawn_detached(self_command("--upload-file", self.output_path))
+        self.close_all()
+
+    def cancel_and_quit(self) -> None:
+        self.timer.stop()
+        self.engine.cleanup()
+        self.close_all()
+
+    def close_all(self) -> None:
+        self.timer.stop()
+        self.border.close()
+        self.close()
+        QApplication.quit()
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if key == Qt.Key_Escape:
+            if self.state in ("ready", "done"):
+                self.cancel_and_quit()
+        elif key in (Qt.Key_Return, Qt.Key_Enter):
+            if self.state == "ready":
+                self.start_recording()
+            elif self.state in ("recording", "paused"):
+                self.stop_and_save()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.LeftButton and not self._drag_offset.isNull():
+            self.move(event.globalPos() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = QPoint()
+
+
+def run_record_region(x: int, y: int, w: int, h: int, auto_start: bool = False) -> None:
+    lock_file = acquire_single_instance_lock(REC_LOCK_PATH)
+    if lock_file is None:
+        notify(APP_NAME, "Đang có một phiên quay video khác hoạt động.")
+        return
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(build_app_icon())
+
+    rect = QRect(int(x), int(y), max(2, int(w) - (int(w) % 2)), max(2, int(h) - (int(h) % 2)))
+    bar = RecordingControlBar(rect, auto_start=auto_start)
+
+    def handle_signal(_signum, _frame) -> None:
+        if bar.state == "exporting":
+            return
+        if bar.state in ("recording", "paused"):
+            QTimer.singleShot(0, bar.stop_and_save)
+        else:
+            QTimer.singleShot(0, bar.cancel_and_quit)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, handle_signal)
+    sig_pump = QTimer()
+    sig_pump.timeout.connect(lambda: None)
+    sig_pump.start(150)
+
+    app.exec_()
+    lock_file.unlock()
 
 
 def run_clipboard_server(png_path: str) -> None:
@@ -1459,24 +3099,34 @@ def run_text_clipboard_server(text: str) -> None:
     app.exec_()
 
 
-def run_upload(png_path: str) -> None:
+def run_upload(file_path: str, delete_after: bool = True) -> None:
     app = QApplication(sys.argv)
     if os.path.exists(ICON_PATH):
         app.setWindowIcon(QIcon(ICON_PATH))
-    notify(APP_NAME, "Đang upload ảnh...")
+    if not os.path.exists(file_path):
+        notify(APP_NAME, f"Không tìm thấy file: {file_path}")
+        return
+    file_size = os.path.getsize(file_path)
+    if file_size > 200 * 1024 * 1024:
+        notify(APP_NAME, "File lớn hơn 200 MB (giới hạn catbox.moe).")
+        return
+    is_video = file_path.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".gif"))
+    notify(APP_NAME, "Đang upload video..." if is_video else "Đang upload ảnh...")
     url = ""
     try:
         boundary = f"----MausShotBoundary{uuid.uuid4().hex}"
-        with open(png_path, "rb") as f:
-            img_bytes = f.read()
+        with open(file_path, "rb") as f:
+            raw_bytes = f.read()
+        fname = os.path.basename(file_path) or ("video.mp4" if is_video else "screenshot.png")
+        ctype = mimetypes.guess_type(fname)[0] or ("video/mp4" if is_video else "image/png")
         parts = [
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="reqtype"\r\n\r\n'
             f"fileupload\r\n".encode("utf-8"),
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="fileToUpload"; filename="screenshot.png"\r\n'
-            f"Content-Type: image/png\r\n\r\n".encode("utf-8"),
-            img_bytes,
+            f'Content-Disposition: form-data; name="fileToUpload"; filename="{fname}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n".encode("utf-8"),
+            raw_bytes,
             f"\r\n--{boundary}--\r\n".encode("utf-8"),
         ]
         body = b"".join(parts)
@@ -1485,30 +3135,40 @@ def run_upload(png_path: str) -> None:
             data=body,
             headers={
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": "MausShot/1.1",
+                "User-Agent": f"MausShot/{APP_VERSION}",
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        timeout_sec = 120 if is_video else 20
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             url = resp.read().decode("utf-8", errors="replace").strip()
     except Exception as e:
-        os.makedirs(SAVE_DIR, exist_ok=True)
-        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        fallback = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
-        try:
-            os.replace(png_path, fallback)
-        except OSError:
-            pass
-        notify(APP_NAME, f"Upload thất bại ({e}). Đã lưu local: {fallback}")
+        if delete_after:
+            os.makedirs(SAVE_DIR, exist_ok=True)
+            ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            fallback = os.path.join(SAVE_DIR, f"Screenshot_{ts}.png")
+            try:
+                os.replace(file_path, fallback)
+            except OSError:
+                pass
+            notify(APP_NAME, f"Upload thất bại ({e}). Đã lưu local: {fallback}")
+        else:
+            notify(APP_NAME, f"Upload thất bại ({e}). File vẫn giữ ở: {file_path}")
         return
 
-    try:
-        os.remove(png_path)
-    except OSError:
-        pass
+    if delete_after:
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
 
     if url.startswith("http"):
         notify(APP_NAME, f"Upload xong & đã copy link: {url}")
+        if is_wayland() and shutil.which("wl-copy"):
+            copy_text_linux(url)
+            QTimer.singleShot(300, app.quit)
+            app.exec_()
+            return
         cb = app.clipboard()
         cb.setText(url)
         if sys.platform.startswith("linux"):
@@ -1797,16 +3457,20 @@ def acquire_single_instance_lock(lock_path: str) -> QLockFile | None:
     return None
 
 
-def send_ipc_capture() -> bool:
+def send_ipc_command(cmd: str = "capture") -> bool:
     sock = QLocalSocket()
     sock.connectToServer(IPC_SERVER_NAME)
     if not sock.waitForConnected(250):
         return False
-    sock.write(b"capture\n")
+    sock.write(f"{cmd}\n".encode("utf-8"))
     sock.flush()
     sock.waitForBytesWritten(250)
     sock.disconnectFromServer()
     return True
+
+
+def send_ipc_capture() -> bool:
+    return send_ipc_command("capture")
 
 
 def _tray_launch_command_str() -> str:
@@ -1922,11 +3586,31 @@ def setup_gnome_keybind() -> tuple[bool, str]:
             cur_ss = subprocess.check_output(
                 ["gsettings", "get", "org.gnome.shell.keybindings", "screenshot"],
                 text=True,
+                stderr=subprocess.DEVNULL,
             ).strip()
             if cur_ss == "['Print']":
                 subprocess.run(
                     ["gsettings", "set", "org.gnome.shell.keybindings", "screenshot", "['<Shift>Print']"],
                     check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+        # Ubuntu 20.04 (GNOME 3.36) stores screenshot binding in media-keys
+        try:
+            cur_legacy = subprocess.check_output(
+                ["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "screenshot"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if cur_legacy in ("'Print'", "['Print']"):
+                target_val = "'<Shift>Print'" if cur_legacy.startswith("'") else "['<Shift>Print']"
+                subprocess.run(
+                    ["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "screenshot", target_val],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                 )
         except Exception:
             pass
@@ -1946,10 +3630,11 @@ def setup_gnome_keybind() -> tuple[bool, str]:
                 other_bind = subprocess.check_output(
                     ["gsettings", "get", other_schema, "binding"],
                     text=True,
+                    stderr=subprocess.DEVNULL,
                 ).strip()
                 if other_bind == "'Print'":
                     subprocess.run(["gsettings", "set", other_schema, "binding", ""], check=False)
-                elif other_bind.lower() == "'<ctrl><alt>s'":
+                elif other_bind.lower() in ("'<ctrl><alt>s'", "'<primary><alt>s'", "'<control><alt>s'"):
                     alt_taken = True
             except Exception:
                 pass
@@ -2113,8 +3798,12 @@ class MausShotTrayApp(QObject):
     def _build_menu(self) -> None:
         menu = QMenu()
         act_capture = QAction("Chụp màn hình ngay", menu)
-        act_capture.triggered.connect(lambda: QTimer.singleShot(180, self.start_capture))
+        act_capture.triggered.connect(lambda: QTimer.singleShot(180, lambda: self.start_capture(False)))
         menu.addAction(act_capture)
+
+        act_record = QAction("Quay video màn hình", menu)
+        act_record.triggered.connect(lambda: QTimer.singleShot(180, lambda: self.start_capture(True)))
+        menu.addAction(act_record)
 
         hotkey_str = " / ".join(self.active_labels) if self.active_labels else "Chưa bật phím tắt"
         act_hk = QAction(f"Phím tắt: {hotkey_str}", menu)
@@ -2161,18 +3850,20 @@ class MausShotTrayApp(QObject):
                 continue
             if sock.waitForReadyRead(100):
                 data = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
-                if "capture" in data:
-                    QTimer.singleShot(20, self.trigger_capture)
+                if "record" in data:
+                    QTimer.singleShot(20, lambda: self.trigger_capture(True))
+                elif "capture" in data:
+                    QTimer.singleShot(20, lambda: self.trigger_capture(False))
             sock.disconnectFromServer()
 
-    def trigger_capture(self) -> None:
+    def trigger_capture(self, record_mode: bool = False) -> None:
         if self.capturing or self.overlay is not None:
             if self.overlay is not None:
                 self.overlay._ensure_focus()
             return
-        self.start_capture()
+        self.start_capture(record_mode=record_mode)
 
-    def start_capture(self) -> None:
+    def start_capture(self, record_mode: bool = False) -> None:
         if self.capturing or self.overlay is not None:
             return
         self.capturing = True
@@ -2181,7 +3872,9 @@ class MausShotTrayApp(QObject):
             self.capturing = False
             notify(APP_NAME, "Không chụp được màn hình.")
             return
-        self.overlay = MausShotOverlay(full_pixmap, vgeom, monitors, on_done=self._on_overlay_done)
+        self.overlay = MausShotOverlay(
+            full_pixmap, vgeom, monitors, on_done=self._on_overlay_done, record_mode=record_mode
+        )
         show_overlay_for_platform(self.overlay)
 
     def _on_overlay_done(self) -> None:
@@ -2209,7 +3902,7 @@ class MausShotTrayApp(QObject):
         self.app.quit()
 
 
-def run_capture_once() -> None:
+def run_capture_once(record_mode: bool = False) -> None:
     lock_file = acquire_single_instance_lock(LOCK_PATH)
     if lock_file is None:
         return
@@ -2223,7 +3916,7 @@ def run_capture_once() -> None:
         lock_file.unlock()
         sys.exit(1)
 
-    overlay = MausShotOverlay(full_pixmap, vgeom, monitors)
+    overlay = MausShotOverlay(full_pixmap, vgeom, monitors, record_mode=record_mode)
 
     def handle_signal(_signum, _frame) -> None:
         overlay.close_app()
@@ -2296,8 +3989,25 @@ def run_tray_mode() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--serve-clipboard", metavar="PNG", help="Internal clipboard server")
+    parser.add_argument("--serve-text", metavar="TEXT", help="Internal text clipboard server")
     parser.add_argument("--pin", metavar="PNG", help="Show pinned floating screenshot")
     parser.add_argument("--upload", metavar="PNG", help="Upload screenshot and copy link")
+    parser.add_argument("--upload-file", metavar="FILE", help="Upload video/image file without deleting it")
+    parser.add_argument("--record", action="store_true", help="Open selection overlay in video recording mode")
+    parser.add_argument(
+        "--record-region",
+        nargs=4,
+        type=int,
+        metavar=("X", "Y", "W", "H"),
+        help="Open floating recorder bar for a screen region",
+    )
+    parser.add_argument(
+        "--wayland-portal-recorder",
+        nargs="+",
+        metavar="ARG",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument("--auto-start", action="store_true", help="Start recording immediately with --record-region")
     parser.add_argument("--tray", action="store_true", help="Run in background system tray with global hotkeys")
     parser.add_argument("--capture", action="store_true", help="Capture screen immediately")
     parser.add_argument("--setup-hotkey", action="store_true", help="Bind PrtSc key on GNOME desktop (Linux)")
@@ -2312,11 +4022,28 @@ def main() -> None:
     if args.serve_clipboard:
         run_clipboard_server(args.serve_clipboard)
         return
+    if args.serve_text is not None:
+        run_text_clipboard_server(args.serve_text)
+        return
     if args.pin:
         run_pin_window(args.pin)
         return
     if args.upload:
-        run_upload(args.upload)
+        run_upload(args.upload, delete_after=True)
+        return
+    if args.upload_file:
+        run_upload(args.upload_file, delete_after=False)
+        return
+    if args.wayland_portal_recorder:
+        vals = [int(v) for v in args.wayland_portal_recorder]
+        rx, ry, rw, rh, rfps = vals[0], vals[1], vals[2], vals[3], vals[4]
+        sw = vals[5] if len(vals) > 5 else 0
+        sh = vals[6] if len(vals) > 6 else 0
+        run_wayland_portal_recorder(rx, ry, rw, rh, rfps, sw, sh)
+        return
+    if args.record_region:
+        rx, ry, rw, rh = args.record_region
+        run_record_region(rx, ry, rw, rh, auto_start=args.auto_start)
         return
     if args.setup_hotkey:
         ok, msg = setup_gnome_keybind()
@@ -2326,6 +4053,12 @@ def main() -> None:
         ok, msg = set_autostart(args.autostart == "on")
         print(msg)
         sys.exit(0 if ok else 1)
+
+    if args.record:
+        if send_ipc_command("record"):
+            return
+        run_capture_once(record_mode=True)
+        return
 
     if args.capture:
         # If tray is already running, trigger it via IPC for instant capture

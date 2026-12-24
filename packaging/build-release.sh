@@ -52,13 +52,14 @@ Priority: optional
 Architecture: all
 Installed-Size: ${INSTALLED_KB}
 Maintainer: hathai2k2 <hathai0217@gmail.com>
-Depends: python3 (>= 3.10), python3-pyqt5, python3-pyqt5.qtx11extras, python3-pyqt5.qtsvg, libnotify-bin, curl
-Recommends: wl-clipboard
+Depends: python3 (>= 3.8), python3-pyqt5, python3-pyqt5.qtx11extras, python3-pyqt5.qtsvg, libnotify-bin, curl, ffmpeg
+Recommends: wl-clipboard, python3-gi, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-good
 Homepage: https://github.com/hathai2k2/mausshot
-Description: Lightweight Lightshot-style screenshot and annotation tool for Ubuntu
- Multi-monitor X11 screenshot overlay with floating annotation tools
- (pen, line, arrow, rectangle, highlighter, text, pixelate blur) and
- quick copy, save, pin, and upload actions.
+Description: Lightweight Lightshot-style screenshot, annotation and screen recording tool for Ubuntu
+ Multi-monitor X11/Wayland screenshot overlay with floating annotation tools
+ (pen, line, arrow, rectangle, highlighter, text, pixelate blur), quick
+ copy/save/pin/upload actions, and region video recording (MP4/GIF, audio,
+ pause/resume) via ffmpeg on X11 and ScreenCast Portal+PipeWire+GStreamer on Wayland.
 EOF
 
 cat > "$DEB_STAGE/DEBIAN/postinst" <<'EOF'

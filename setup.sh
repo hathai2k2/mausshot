@@ -31,26 +31,31 @@ if command -v apt-get >/dev/null 2>&1 && [ -n "$DEB_URL" ] && [ "${MAUSSHOT_USER
   echo "==> Tải gói .deb: $DEB_URL"
   DEB_FILE="$TMP_DIR/mausshot.deb"
   curl -fsSL "$DEB_URL" -o "$DEB_FILE"
+  # Ensure apt's sandbox user (_apt) can read the local .deb without permission warnings
+  chmod 0755 "$TMP_DIR"
+  chmod 0644 "$DEB_FILE"
   echo "==> Dọn launcher bản cài user cũ (nếu có) để tránh trùng PATH..."
   rm -f "$HOME/.local/bin/mausshot" "$HOME/.local/share/applications/mausshot.desktop"
   echo "==> Cài đặt MausShot bằng apt (có thể cần nhập mật khẩu sudo)..."
+  run_apt() {
+    sudo apt-get update -qq || true
+    if ! sudo apt-get install -y "$DEB_FILE"; then
+      echo "==> Gợi ý: nếu thiếu ffmpeg/pyqt5 trên Ubuntu minimal, bật kho universe: sudo add-apt-repository universe && sudo apt-get update && sudo apt-get install -y $DEB_FILE" >&2
+      return 1
+    fi
+    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+      sudo apt-get install -y wl-clipboard python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-good || true
+    fi
+  }
   if [ -r /dev/tty ]; then
-    sudo apt-get update -qq < /dev/tty
-    sudo apt-get install -y "$DEB_FILE" < /dev/tty
-    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-      sudo apt-get install -y wl-clipboard < /dev/tty || true
-    fi
+    run_apt < /dev/tty
   else
-    sudo apt-get update -qq
-    sudo apt-get install -y "$DEB_FILE"
-    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-      sudo apt-get install -y wl-clipboard || true
-    fi
+    run_apt
   fi
   echo "==> Đang tự động gán phím PrtSc và Ctrl+Alt+S..."
   /usr/bin/mausshot --setup-hotkey || true
   /usr/bin/mausshot --version || true
-  echo "==> Xong! Bấm PrtSc (hoặc Ctrl+Alt+S) để chụp màn hình ngay."
+  echo "==> Xong! Bấm PrtSc (hoặc Ctrl+Alt+S) để chụp ảnh / Ctrl+R để quay video vùng chọn."
   exit 0
 fi
 
