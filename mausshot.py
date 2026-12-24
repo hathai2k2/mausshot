@@ -319,17 +319,17 @@ def run_wayland_portal_recorder(
     stream_w = int(sz[0]) if isinstance(sz, (tuple, list)) and len(sz) >= 2 else 0
     stream_h = int(sz[1]) if isinstance(sz, (tuple, list)) and len(sz) >= 2 else 0
 
-    def compute_crop() -> tuple[int, int, int, int]:
+    def recompute_crop(nx: int, ny: int, nw: int, nh: int) -> tuple[int, int, int, int]:
         if src_type != 1 or stream_w <= 0 or stream_h <= 0:
             return (0, 0, 0, 0)
         sx = stream_w / float(screen_w) if screen_w > 0 and abs(stream_w - screen_w) > 2 else 1.0
         sy = stream_h / float(screen_h) if screen_h > 0 and abs(stream_h - screen_h) > 2 else 1.0
-        rel_x = x - stream_x if sx == 1.0 else x
-        rel_y = y - stream_y if sy == 1.0 else y
+        rel_x = nx - stream_x if sx == 1.0 else nx
+        rel_y = ny - stream_y if sy == 1.0 else ny
         left = max(0, int(round(rel_x * sx)))
         top = max(0, int(round(rel_y * sy)))
-        crop_w = max(2, int(round(w * sx)))
-        crop_h = max(2, int(round(h * sy)))
+        crop_w = max(2, int(round(nw * sx)))
+        crop_h = max(2, int(round(nh * sy)))
         if left >= stream_w - 2 or top >= stream_h - 2:
             return (0, 0, 0, 0)
         right = max(0, stream_w - (left + crop_w))
@@ -350,7 +350,7 @@ def run_wayland_portal_recorder(
             return (0, 0, 0, 0)
         return (left, top, right, bottom)
 
-    crop_l, crop_t, crop_r, crop_b = compute_crop()
+    crop_l, crop_t, crop_r, crop_b = recompute_crop(x, y, w, h)
 
     def build_gst_pipeline(out_path: str, audio_source: str) -> tuple[Gst.Pipeline | None, str]:
         if Gst.ElementFactory.find("vp8enc") is not None:
@@ -473,6 +473,13 @@ def run_wayland_portal_recorder(
                 current_pipe = pipe
                 current_out = out_path
                 emit({"event": "started", "out": out_path})
+            elif cmd == "set_region":
+                nx = int(req.get("x", x))
+                ny = int(req.get("y", y))
+                nw = int(req.get("w", w))
+                nh = int(req.get("h", h))
+                crop_l, crop_t, crop_r, crop_b = recompute_crop(nx, ny, nw, nh)
+                emit({"event": "region_updated", "crop": [crop_l, crop_t, crop_r, crop_b]})
             elif cmd == "stop":
                 out_file, size = stop_current_pipe()
                 emit({"event": "stopped", "path": out_file, "size": size})
@@ -568,17 +575,19 @@ from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
     QPlainTextEdit,
     QPushButton,
     QSystemTrayIcon,
+    QVBoxLayout,
     QWidget,
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 _USER_TAG = re.sub(r"[^A-Za-z0-9_]", "_", getpass.getuser() or "user")
 LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_instance_{_USER_TAG}.lock")
 TRAY_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_tray_{_USER_TAG}.lock")
@@ -1265,29 +1274,37 @@ class MausShotOverlay(QWidget):
         mon = self.monitor_for_point(QPointF(sx + sw, sy + sh))
         mx, my, mw, mh = mon.x(), mon.y(), mon.width(), mon.height()
 
-        v_tools = [
-            ("pen", "pen", "Bút vẽ tự do (1)"),
-            ("line", "line", "Đường thẳng (2)"),
-            ("arrow", "arrow", "Mũi tên (3)"),
-            ("rect", "rect", "Khung chữ nhật (4)"),
-            ("highlight", "highlight", "Bút dạ quang (5)"),
-            ("text", "text", "Chèn chữ (6)"),
-            ("blur", "blur", "Làm mờ / Che thông tin (7)"),
-            ("color", "color", "Chọn màu & nét"),
-            ("undo", "undo", "Hoàn tác (Ctrl+Z)"),
-        ]
-        h_actions = [
-            ("record", "record", "Quay video vùng chọn (Ctrl+R)"),
-            ("upload", "upload", "Upload & copy link (Ctrl+U)"),
-            ("pin", "pin", "Ghim ảnh lên màn hình (Ctrl+P)"),
-            ("save_as", "save_as", "Lưu thành... (Ctrl+Shift+S)"),
-            ("save", "save", "Lưu nhanh (Ctrl+S)"),
-            ("copy", "copy", "Copy vào Clipboard (Ctrl+C / Enter)"),
-            ("close", "close", "Hủy (Esc)"),
-        ]
+        if self.record_mode:
+            v_tools = []
+            h_actions = [
+                ("record", "record", "Quay video vùng chọn (Enter)"),
+                ("fullscreen", "rect", "Chọn toàn màn hình (Ctrl+A)"),
+                ("close", "close", "Hủy (Esc)"),
+            ]
+        else:
+            v_tools = [
+                ("pen", "pen", "Bút vẽ tự do (1)"),
+                ("line", "line", "Đường thẳng (2)"),
+                ("arrow", "arrow", "Mũi tên (3)"),
+                ("rect", "rect", "Khung chữ nhật (4)"),
+                ("highlight", "highlight", "Bút dạ quang (5)"),
+                ("text", "text", "Chèn chữ (6)"),
+                ("blur", "blur", "Làm mờ / Che thông tin (7)"),
+                ("color", "color", "Chọn màu & nét"),
+                ("undo", "undo", "Hoàn tác (Ctrl+Z)"),
+            ]
+            h_actions = [
+                ("record", "record", "Quay video vùng chọn (Ctrl+R)"),
+                ("upload", "upload", "Upload & copy link (Ctrl+U)"),
+                ("pin", "pin", "Ghim ảnh lên màn hình (Ctrl+P)"),
+                ("save_as", "save_as", "Lưu thành... (Ctrl+Shift+S)"),
+                ("save", "save", "Lưu nhanh (Ctrl+S)"),
+                ("copy", "copy", "Copy vào Clipboard (Ctrl+C / Enter)"),
+                ("close", "close", "Hủy (Esc)"),
+            ]
 
         vw = BTN_SIZE + TB_PAD * 2
-        vh = len(v_tools) * BTN_SIZE + (len(v_tools) - 1) * TB_GAP + TB_PAD * 2
+        vh = (len(v_tools) * BTN_SIZE + (len(v_tools) - 1) * TB_GAP + TB_PAD * 2) if v_tools else 0
         hw = len(h_actions) * BTN_SIZE + (len(h_actions) - 1) * TB_GAP + TB_PAD * 2
         hh = BTN_SIZE + TB_PAD * 2
 
@@ -1321,7 +1338,7 @@ class MausShotOverlay(QWidget):
                 "rect": QRectF(hx + TB_PAD + i * (BTN_SIZE + TB_GAP), hy + TB_PAD, BTN_SIZE, BTN_SIZE),
             })
 
-        if self.show_palette:
+        if self.show_palette and v_tools:
             cbtn = next(b for b in self.toolbar_buttons if b["id"] == "color")
             cols, rows, cell, gap = 3, 3, 24, 5
             pw = cols * cell + (cols - 1) * gap + 16
@@ -1348,7 +1365,7 @@ class MausShotOverlay(QWidget):
         else:
             self.palette_rect = None
 
-        return QRectF(vx, vy, vw, vh), QRectF(hx, hy, hw, hh)
+        return (QRectF(vx, vy, vw, vh) if v_tools else None), QRectF(hx, hy, hw, hh)
 
     def hit_button(self, pt: QPointF) -> dict | None:
         for b in self.toolbar_buttons:
@@ -1756,6 +1773,11 @@ class MausShotOverlay(QWidget):
             self.update()
         elif tid == "undo":
             self.action_undo()
+        elif tid == "fullscreen":
+            mon = self.monitor_for_point(self.mouse_pos)
+            self.sel = QRectF(mon)
+            self.has_selection = True
+            self.update()
         elif tid == "record":
             self.action_record()
         elif tid == "upload":
@@ -2366,6 +2388,8 @@ class ScreenRecorderEngine:
             ok, p_warn = self._ensure_portal_helper(x, y, w, h, fps)
             if not ok:
                 return False, p_warn
+            if self.segments:
+                self._portal_send({"cmd": "set_region", "x": int(x), "y": int(y), "w": int(w), "h": int(h)})
             audio_src = ""
             has_audio = False
             warning = p_warn
@@ -2585,23 +2609,38 @@ class ScreenRecorderEngine:
 
 
 class RecordingRegionBorder(QWidget):
-    """Click-through dashed frame drawn strictly outside the recorded rectangle."""
+    """Hollow frame strictly outside the capture rect: center hole passes clicks through,
+    edges/corners let users resize (when ready) or move (when paused, or Shift+drag when ready)."""
+
+    rect_changed = pyqtSignal(QRect)
 
     def __init__(self, target_rect: QRect):
         super().__init__()
-        self.pad = 3
+        self.pad = 8  # Outer grab zone thickness (always strictly outside target_rect)
         self.target_rect = QRect(target_rect)
-        self.state = "ready"  # ready | recording | paused
+        self.state = "ready"  # ready | countdown | recording | paused
+        self._drag_mode: str | None = None
+        self._drag_start_global = QPoint()
+        self._drag_orig_rect = QRect()
+
         self.setWindowFlags(
             Qt.FramelessWindowHint
             | Qt.WindowStaysOnTopHint
             | Qt.Tool
-            | Qt.WindowTransparentForInput
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        outer = target_rect.adjusted(-self.pad, -self.pad, self.pad, self.pad)
+        self.setMouseTracking(True)
+        self._sync_geometry()
+
+    def _screen_bounds(self) -> QRect:
+        app = QApplication.instance()
+        if app is not None and app.primaryScreen() is not None:
+            return app.primaryScreen().virtualGeometry()
+        return QRect(0, 0, 1920, 1080)
+
+    def _sync_geometry(self) -> None:
+        outer = self.target_rect.adjusted(-self.pad, -self.pad, self.pad, self.pad)
         self.setGeometry(outer)
         self._apply_edge_mask()
 
@@ -2615,62 +2654,340 @@ class RecordingRegionBorder(QWidget):
 
     def set_state(self, state: str) -> None:
         self.state = state
+        self._drag_mode = None
+        if state == "recording":
+            self.setCursor(Qt.ArrowCursor)
         self.update()
+
+    def _hit_zone(self, pt: QPoint) -> str | None:
+        if self.state == "recording" or self.state == "countdown":
+            return None
+        if self.state == "paused":
+            return "move"
+        w, h = self.width(), self.height()
+        corner = 20
+        near_l = pt.x() < corner
+        near_r = pt.x() >= w - corner
+        near_t = pt.y() < corner
+        near_b = pt.y() >= h - corner
+        if near_t and near_l:
+            return "nw"
+        if near_t and near_r:
+            return "ne"
+        if near_b and near_l:
+            return "sw"
+        if near_b and near_r:
+            return "se"
+        if pt.y() < self.pad:
+            return "n"
+        if pt.y() >= h - self.pad:
+            return "s"
+        if pt.x() < self.pad:
+            return "w"
+        if pt.x() >= w - self.pad:
+            return "e"
+        return None
+
+    def _cursor_for_zone(self, zone: str | None) -> Qt.CursorShape:
+        if zone == "move":
+            return Qt.SizeAllCursor
+        if zone in ("nw", "se"):
+            return Qt.SizeFDiagCursor
+        if zone in ("ne", "sw"):
+            return Qt.SizeBDiagCursor
+        if zone in ("n", "s"):
+            return Qt.SizeVerCursor
+        if zone in ("e", "w"):
+            return Qt.SizeHorCursor
+        return Qt.ArrowCursor
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.LeftButton or self.state in ("recording", "countdown"):
+            return
+        if self.state == "paused" or (event.modifiers() & Qt.ShiftModifier):
+            self._drag_mode = "move"
+        else:
+            self._drag_mode = self._hit_zone(event.pos())
+        if self._drag_mode:
+            self._drag_start_global = event.globalPos()
+            self._drag_orig_rect = QRect(self.target_rect)
+            self.setCursor(self._cursor_for_zone(self._drag_mode))
+
+    def mouseMoveEvent(self, event) -> None:
+        if not self._drag_mode:
+            zone = "move" if (self.state == "paused" or (self.state == "ready" and (event.modifiers() & Qt.ShiftModifier))) else self._hit_zone(event.pos())
+            self.setCursor(self._cursor_for_zone(zone))
+            return
+
+        delta = event.globalPos() - self._drag_start_global
+        bounds = self._screen_bounds()
+        orig = self._drag_orig_rect
+        min_w, min_h = 64, 48
+
+        if self._drag_mode == "move":
+            nx = int(clamp(orig.x() + delta.x(), bounds.left(), bounds.right() - orig.width() + 1))
+            ny = int(clamp(orig.y() + delta.y(), bounds.top(), bounds.bottom() - orig.height() + 1))
+            new_rect = QRect(nx, ny, orig.width(), orig.height())
+        else:
+            x1, y1, x2, y2 = orig.left(), orig.top(), orig.right() + 1, orig.bottom() + 1
+            if "w" in self._drag_mode:
+                x1 = int(clamp(orig.left() + delta.x(), bounds.left(), x2 - min_w))
+            if "e" in self._drag_mode:
+                x2 = int(clamp(orig.right() + 1 + delta.x(), x1 + min_w, bounds.right() + 1))
+            if "n" in self._drag_mode:
+                y1 = int(clamp(orig.top() + delta.y(), bounds.top(), y2 - min_h))
+            if "s" in self._drag_mode:
+                y2 = int(clamp(orig.bottom() + 1 + delta.y(), y1 + min_h, bounds.bottom() + 1))
+            nw = max(min_w, (x2 - x1) - ((x2 - x1) % 2))
+            nh = max(min_h, (y2 - y1) - ((y2 - y1) % 2))
+            if "w" in self._drag_mode:
+                x1 = x2 - nw
+            if "n" in self._drag_mode:
+                y1 = y2 - nh
+            new_rect = QRect(x1, y1, nw, nh)
+
+        if new_rect != self.target_rect:
+            self.target_rect = new_rect
+            self._sync_geometry()
+            self.update()
+            self.rect_changed.emit(QRect(new_rect))
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag_mode:
+            self._drag_mode = None
+            zone = self._hit_zone(event.pos())
+            self.setCursor(self._cursor_for_zone(zone))
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         if self.state == "recording":
-            col = QColor(239, 68, 68, 250)
-            style = Qt.DashLine
+            line_col = QColor(239, 68, 68, 225)
+            corner_col = QColor(248, 113, 113, 255)
+            style = Qt.SolidLine
         elif self.state == "paused":
-            col = QColor(245, 158, 11, 250)
+            line_col = QColor(245, 158, 11, 230)
+            corner_col = QColor(251, 191, 36, 255)
+            style = Qt.DashLine
+        elif self.state == "countdown":
+            line_col = QColor(251, 191, 36, 235)
+            corner_col = QColor(253, 224, 71, 255)
             style = Qt.SolidLine
         else:
-            col = QColor(168, 85, 247, 250)
+            line_col = QColor(168, 85, 247, 230)
+            corner_col = QColor(192, 132, 252, 255)
             style = Qt.DashLine
-        pen = QPen(col, 2.0, style)
-        painter.setPen(pen)
+
+        # Draw strictly outside target_rect (target_rect occupies [pad .. w-pad])
+        p = self.pad - 1.5
+        rw = self.width() - 2 * p
+        rh = self.height() - 2 * p
+        painter.setPen(QPen(line_col, 1.8, style))
         painter.setBrush(Qt.NoBrush)
-        painter.drawRect(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+        painter.drawRect(QRectF(p, p, rw, rh))
+
+        # Bold L-shaped corner brackets for easy visual grabbing
+        bl = max(12.0, min(26.0, min(rw, rh) * 0.16))
+        painter.setPen(QPen(corner_col, 4.0, Qt.SolidLine, Qt.SquareCap))
+        painter.drawLine(QPointF(p, p), QPointF(p + bl, p))
+        painter.drawLine(QPointF(p, p), QPointF(p, p + bl))
+        painter.drawLine(QPointF(p + rw, p), QPointF(p + rw - bl, p))
+        painter.drawLine(QPointF(p + rw, p), QPointF(p + rw, p + bl))
+        painter.drawLine(QPointF(p, p + rh), QPointF(p + bl, p + rh))
+        painter.drawLine(QPointF(p, p + rh), QPointF(p, p + rh - bl))
+        painter.drawLine(QPointF(p + rw, p + rh), QPointF(p + rw - bl, p + rh))
+        painter.drawLine(QPointF(p + rw, p + rh), QPointF(p + rw, p + rh - bl))
+
+        # Subtle midpoint edge grips when editable
+        if self.state == "ready":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(corner_col)
+            mx = p + rw / 2.0
+            my = p + rh / 2.0
+            painter.drawRoundedRect(QRectF(mx - 12, p - 2, 24, 4), 2, 2)
+            painter.drawRoundedRect(QRectF(mx - 12, p + rh - 2, 24, 4), 2, 2)
+            painter.drawRoundedRect(QRectF(p - 2, my - 12, 4, 24), 2, 2)
+            painter.drawRoundedRect(QRectF(p + rw - 2, my - 12, 4, 24), 2, 2)
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    mins, rem = divmod(secs, 60)
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs:02d}:{mins:02d}:{rem:02d}" if hrs else f"{mins:02d}:{rem:02d}"
+
+
+def _extract_video_thumbnail(video_path: str, width: int = 104, height: int = 62) -> QPixmap | None:
+    if not video_path or not os.path.exists(video_path):
+        return None
+    ffmpeg_bin = find_ffmpeg()
+    if not ffmpeg_bin:
+        return None
+    fd, tmp_png = tempfile.mkstemp(prefix="mausshot_thumb_", suffix=".png")
+    os.close(fd)
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", video_path, "-vframes", "1",
+                "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}",
+                tmp_png,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if res.returncode == 0 and os.path.exists(tmp_png) and os.path.getsize(tmp_png) > 0:
+            pm = QPixmap(tmp_png)
+            if not pm.isNull():
+                return pm
+    except Exception:
+        pass
+    finally:
+        try:
+            os.remove(tmp_png)
+        except OSError:
+            pass
+    return None
+
+
+class FrameMoveTab(QWidget):
+    """Small draggable tab pinned right above the capture frame so moving it needs no Shift key."""
+
+    dragged = pyqtSignal(QPoint)
+
+    def __init__(self, target_rect: QRect):
+        super().__init__()
+        self.target_rect = QRect(target_rect)
+        self.state = "ready"  # ready | paused
+        self._dragging = False
+        self._drag_start = QPoint()
+        self._orig_top_left = QPoint()
+
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setCursor(Qt.SizeAllCursor)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.pill = QLabel()
+        self.pill.setAttribute(Qt.WA_StyledBackground, True)
+        lay.addWidget(self.pill)
+        self.update_view(target_rect, "ready")
+
+    def update_view(self, target_rect: QRect, state: str) -> None:
+        self.target_rect = QRect(target_rect)
+        self.state = state
+        if state == "paused":
+            bg, bd, fg = "#2a2010", "rgba(251,191,36,0.75)", "#fbbf24"
+            tip = "Kéo để dời khung quay (giữ nguyên kích thước)"
+        else:
+            bg, bd, fg = "#1e1a2b", "rgba(192,132,252,0.75)", "#e9d5ff"
+            tip = "Kéo để dời cả khung quay (không cần giữ Shift)"
+        self.pill.setText(f"⠿  Kéo · {target_rect.width()}×{target_rect.height()}")
+        self.pill.setToolTip(tip)
+        self.pill.setStyleSheet(
+            f"QLabel {{ background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
+            f"border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: bold; }}"
+        )
+        self.pill.adjustSize()
+        self.adjustSize()
+        app = QApplication.instance()
+        screen = app.screenAt(target_rect.center()) if app else None
+        if screen is None and app is not None:
+            screen = app.primaryScreen()
+        sgeom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        x = int(clamp(target_rect.left() - 4, sgeom.left() + 4, sgeom.right() - self.width() - 4))
+        y = target_rect.top() - self.height() - 10
+        if y < sgeom.top() + 4:
+            y = target_rect.bottom() + 10
+        self.move(x, y)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._drag_start = event.globalPos()
+            self._orig_top_left = self.target_rect.topLeft()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and (event.buttons() & Qt.LeftButton):
+            delta = event.globalPos() - self._drag_start
+            self.dragged.emit(self._orig_top_left + delta)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._dragging = False
 
 
 class RecordingControlBar(QWidget):
-    """Compact draggable floating control bar placed outside the capture region."""
+    """Sleek draggable floating recording toolbar & post-record preview card."""
 
     export_finished = pyqtSignal(bool, str)
+    upload_finished = pyqtSignal(bool, str, str)
 
     def __init__(self, target_rect: QRect, auto_start: bool = False):
         super().__init__()
         self.target_rect = QRect(target_rect)
         self.engine = ScreenRecorderEngine()
         self.border = RecordingRegionBorder(target_rect)
+        self.move_tab = FrameMoveTab(target_rect)
 
-        self.state = "ready"  # ready | recording | paused | exporting | done
+        self.state = "ready"  # ready | countdown | recording | paused | exporting | done
         self.fmt = "mp4"
         self.fps_idx = 1  # 30 fps
         self.audio_modes = ["none", "system", "mic"]
         self.audio_idx = 0
+        self.countdown_enabled = False
+        self.countdown_left = 0
         self.elapsed_sec = 0.0
         self._seg_started_at = 0.0
         self._blink_on = True
+        self._confirm_discard = False
         self.output_path = ""
+        self.output_thumb: QPixmap | None = None
+        self.upload_state = "idle"  # idle | uploading | done | error
+        self.upload_url = ""
+        self.upload_host = ""
+        self.upload_error = ""
+        self.copied_feedback = False
         self._drag_offset = QPoint()
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setStyleSheet(
-            "QWidget#barInner { background-color: #1c1c24; border: 1px solid rgba(255,255,255,0.20); border-radius: 9px; }"
-            "QLabel { color: #f4f4fa; font-family: 'Sans Serif'; font-size: 12px; font-weight: bold; }"
-            "QPushButton { background: rgba(255,255,255,0.10); color: #f4f4fa; border: none; border-radius: 6px; "
+            "QWidget#barInner { background-color: #18181f; border: 1px solid rgba(255,255,255,0.16); border-radius: 12px; }"
+            "QLabel { color: #f4f4fa; font-family: 'Sans Serif'; font-size: 12px; }"
+            "QLabel#grip { color: rgba(255,255,255,0.34); font-size: 14px; padding: 0px 2px; }"
+            "QLabel#meta { color: rgba(244,244,250,0.62); font-size: 11px; }"
+            "QLabel#title { color: #f8f8fc; font-size: 12px; font-weight: bold; }"
+            "QLabel#okText { color: #4ade80; font-size: 11px; font-weight: bold; }"
+            "QLabel#errText { color: #f87171; font-size: 11px; }"
+            "QFrame#vSep { background-color: rgba(255,255,255,0.14); max-width: 1px; min-width: 1px; margin: 3px 1px; }"
+            "QFrame#hSep { background-color: rgba(255,255,255,0.10); max-height: 1px; min-height: 1px; }"
+            "QWidget#segWrap { background-color: rgba(255,255,255,0.07); border-radius: 7px; }"
+            "QPushButton { background: rgba(255,255,255,0.09); color: #f4f4fa; border: none; border-radius: 7px; "
             "padding: 5px 10px; font-size: 12px; font-weight: bold; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.20); }"
-            "QPushButton#btnRec { background: #dc2626; color: white; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.17); }"
+            "QPushButton:disabled { color: rgba(255,255,255,0.40); background: rgba(255,255,255,0.05); }"
+            "QPushButton#segBtn { background: transparent; color: rgba(244,244,250,0.68); padding: 4px 8px; border-radius: 6px; font-size: 11px; }"
+            "QPushButton#segBtn:hover { color: #ffffff; background: rgba(255,255,255,0.10); }"
+            "QPushButton#segActive { background: #7c3aed; color: #ffffff; padding: 4px 8px; border-radius: 6px; font-size: 11px; }"
+            "QPushButton#btnRec { background: #dc2626; color: white; padding: 5px 12px; }"
             "QPushButton#btnRec:hover { background: #ef4444; }"
-            "QPushButton#btnStop { background: #7c3aed; color: white; }"
+            "QPushButton#btnPrimary { background: #7c3aed; color: white; padding: 5px 11px; }"
+            "QPushButton#btnPrimary:hover { background: #9333ea; }"
+            "QPushButton#btnStop { background: #7c3aed; color: white; padding: 5px 11px; }"
             "QPushButton#btnStop:hover { background: #9333ea; }"
-            "QPushButton#btnClose { color: #f87171; padding: 5px 8px; }"
-            "QPushButton#btnClose:hover { background: rgba(239,68,68,0.24); }"
+            "QPushButton#btnDelayOn { background: rgba(245,158,11,0.24); color: #fbbf24; border: 1px solid rgba(251,191,36,0.45); padding: 4px 7px; font-size: 11px; }"
+            "QPushButton#btnDelayOff { background: rgba(255,255,255,0.07); color: rgba(244,244,250,0.68); padding: 4px 7px; font-size: 11px; }"
+            "QPushButton#btnIcon { background: rgba(255,255,255,0.08); color: rgba(244,244,250,0.86); padding: 5px 8px; font-size: 12px; }"
+            "QPushButton#btnClose { background: transparent; color: rgba(248,113,113,0.92); padding: 5px 8px; }"
+            "QPushButton#btnClose:hover { background: rgba(239,68,68,0.22); color: #fecaca; }"
+            "QPushButton#btnDiscardConfirm { background: #dc2626; color: #ffffff; padding: 5px 9px; }"
+            "QMenu { background-color: #1f1f28; color: #f4f4fa; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; font-size: 12px; }"
+            "QMenu::item:selected { background-color: #7c3aed; color: white; }"
+            "QMenu::item:disabled { color: rgba(255,255,255,0.35); }"
         )
         outer_layout = QHBoxLayout(self)
         outer_layout.setContentsMargins(0, 0, 0, 0)
@@ -2679,16 +2996,29 @@ class RecordingControlBar(QWidget):
         self.inner.setAttribute(Qt.WA_StyledBackground, True)
         outer_layout.addWidget(self.inner)
 
-        self.layout_box = QHBoxLayout(self.inner)
-        self.layout_box.setContentsMargins(8, 6, 8, 6)
-        self.layout_box.setSpacing(6)
+        self.layout_box = QVBoxLayout(self.inner)
+        self.layout_box.setContentsMargins(9, 7, 9, 7)
+        self.layout_box.setSpacing(7)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_tick)
+        self.countdown_timer = QTimer(self)
+        self.countdown_timer.timeout.connect(self._on_countdown_tick)
+        self.discard_reset_timer = QTimer(self)
+        self.discard_reset_timer.setSingleShot(True)
+        self.discard_reset_timer.timeout.connect(self._reset_discard_confirm)
+        self.copy_reset_timer = QTimer(self)
+        self.copy_reset_timer.setSingleShot(True)
+        self.copy_reset_timer.timeout.connect(self._reset_copy_feedback)
+
         self.export_finished.connect(self._on_export_done)
+        self.upload_finished.connect(self._on_upload_done)
+        self.border.rect_changed.connect(self._on_border_rect_changed)
+        self.move_tab.dragged.connect(self._on_move_tab_dragged)
 
         self._rebuild_ui()
         self.border.show()
+        self.move_tab.show()
         self.show()
         self._position_outside_region()
         self.setFocus()
@@ -2703,111 +3033,353 @@ class RecordingControlBar(QWidget):
         if auto_start:
             QTimer.singleShot(120, self.start_recording)
 
-    def _clear_layout(self) -> None:
-        while self.layout_box.count():
-            item = self.layout_box.takeAt(0)
+    def _clear_layout_recursive(self, layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
+            sub = item.layout()
+            if sub is not None:
+                self._clear_layout_recursive(sub)
 
     def _make_btn(self, label: str, tip: str = "", obj_name: str = "") -> QPushButton:
         btn = QPushButton(label)
         btn.setFocusPolicy(Qt.NoFocus)
+        btn.setCursor(Qt.PointingHandCursor)
         if obj_name:
             btn.setObjectName(obj_name)
         if tip:
             btn.setToolTip(tip)
         return btn
 
+    def _make_vsep(self) -> QWidget:
+        sep = QWidget()
+        sep.setFixedSize(1, 18)
+        sep.setStyleSheet("background-color: rgba(255,255,255,0.16);")
+        return sep
+
+    def _make_grip(self) -> QLabel:
+        grip = QLabel("⠿")
+        grip.setObjectName("grip")
+        grip.setCursor(Qt.SizeAllCursor)
+        grip.setToolTip("Kéo để di chuyển thanh quay")
+        return grip
+
+    def _audio_button_label(self) -> str:
+        mode = self.audio_modes[self.audio_idx]
+        if mode == "system":
+            return "Hệ thống ▾"
+        if mode == "mic":
+            return "Mic ▾"
+        return "Tắt âm ▾"
+
+    def _show_fps_menu(self, anchor_btn: QPushButton) -> None:
+        menu = QMenu(self)
+        labels = {15: "15 fps · Nhẹ", 30: "30 fps · Chuẩn", 60: "60 fps · Mượt"}
+        for idx, fps in enumerate(RECORD_FPS_OPTIONS):
+            prefix = "✓ " if idx == self.fps_idx else "   "
+            act = menu.addAction(f"{prefix}{labels.get(fps, f'{fps} fps')}")
+            act.triggered.connect(lambda _checked=False, i=idx: self._set_fps(i))
+        menu.exec_(anchor_btn.mapToGlobal(QPoint(0, anchor_btn.height() + 4)))
+
+    def _show_audio_menu(self, anchor_btn: QPushButton) -> None:
+        menu = QMenu(self)
+        sources = detect_pulse_audio_sources() if sys.platform.startswith("linux") else {}
+        entries = [
+            ("none", "Tắt âm thanh", True),
+            ("system", "Âm thanh hệ thống", "system" in sources or not sys.platform.startswith("linux")),
+            ("mic", "Microphone", "mic" in sources or not sys.platform.startswith("linux")),
+        ]
+        for idx, (mode, label, available) in enumerate(entries):
+            prefix = "✓ " if idx == self.audio_idx else "   "
+            suffix = "" if available else " (không có)"
+            act = menu.addAction(f"{prefix}{label}{suffix}")
+            act.setEnabled(available)
+            act.triggered.connect(lambda _checked=False, i=idx: self._set_audio(i))
+        menu.exec_(anchor_btn.mapToGlobal(QPoint(0, anchor_btn.height() + 4)))
+
+    def _set_format(self, fmt: str) -> None:
+        if self.fmt == fmt:
+            return
+        self.fmt = fmt
+        self.fps_idx = 0 if fmt == "gif" else 1
+        self._rebuild_ui()
+
+    def _set_fps(self, idx: int) -> None:
+        self.fps_idx = idx
+        self._rebuild_ui()
+
+    def _set_audio(self, idx: int) -> None:
+        self.audio_idx = idx
+        self._rebuild_ui()
+
+    def _on_border_rect_changed(self, new_rect: QRect) -> None:
+        self.target_rect = QRect(new_rect)
+        if self.state == "ready" and hasattr(self, "lbl_dim") and self.lbl_dim is not None:
+            self.lbl_dim.setText(f"{new_rect.width()}×{new_rect.height()}")
+        if self.state in ("ready", "paused"):
+            self.move_tab.update_view(new_rect, self.state)
+            self._position_outside_region()
+
+    def _on_move_tab_dragged(self, new_top_left: QPoint) -> None:
+        if self.state not in ("ready", "paused"):
+            return
+        bounds = self.border._screen_bounds()
+        nx = int(clamp(new_top_left.x(), bounds.left(), bounds.right() - self.target_rect.width() + 1))
+        ny = int(clamp(new_top_left.y(), bounds.top(), bounds.bottom() - self.target_rect.height() + 1))
+        new_rect = QRect(nx, ny, self.target_rect.width(), self.target_rect.height())
+        if new_rect == self.target_rect:
+            return
+        self.target_rect = new_rect
+        self.border.target_rect = QRect(new_rect)
+        self.border._sync_geometry()
+        self.border.update()
+        self.move_tab.update_view(new_rect, self.state)
+        self._position_outside_region()
+
+    def _toggle_countdown(self) -> None:
+        self.countdown_enabled = not self.countdown_enabled
+        self._rebuild_ui()
+
+    def _reselect_region(self) -> None:
+        self.timer.stop()
+        self.countdown_timer.stop()
+        self.engine.cleanup()
+        spawn_detached(self_command("--record"))
+        self.close_all()
+
     def _rebuild_ui(self) -> None:
-        self._clear_layout()
+        self._clear_layout_recursive(self.layout_box)
+
         if self.state == "ready":
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            row.addWidget(self._make_grip())
+
             btn_rec = self._make_btn("● Quay", "Bắt đầu quay (Enter)", "btnRec")
-            btn_rec.clicked.connect(self.start_recording)
-            self.layout_box.addWidget(btn_rec)
+            btn_rec.clicked.connect(self.on_press_record)
+            row.addWidget(btn_rec)
 
-            btn_fmt = self._make_btn(self.fmt.upper(), "Đổi định dạng MP4 / GIF")
-            btn_fmt.clicked.connect(self._toggle_format)
-            self.layout_box.addWidget(btn_fmt)
+            row.addWidget(self._make_vsep())
 
-            btn_fps = self._make_btn(f"{RECORD_FPS_OPTIONS[self.fps_idx]}fps", "Đổi tốc độ khung hình")
-            btn_fps.clicked.connect(self._cycle_fps)
-            self.layout_box.addWidget(btn_fps)
+            seg = QWidget()
+            seg.setObjectName("segWrap")
+            seg_lay = QHBoxLayout(seg)
+            seg_lay.setContentsMargins(2, 2, 2, 2)
+            seg_lay.setSpacing(2)
+            b_mp4 = self._make_btn("MP4", "Quay video MP4 (H.264)", "segActive" if self.fmt == "mp4" else "segBtn")
+            b_mp4.clicked.connect(lambda: self._set_format("mp4"))
+            b_gif = self._make_btn("GIF", "Quay ảnh động GIF", "segActive" if self.fmt == "gif" else "segBtn")
+            b_gif.clicked.connect(lambda: self._set_format("gif"))
+            seg_lay.addWidget(b_mp4)
+            seg_lay.addWidget(b_gif)
+            row.addWidget(seg)
+
+            btn_fps = self._make_btn(f"{RECORD_FPS_OPTIONS[self.fps_idx]}fps ▾", "Chọn tốc độ khung hình")
+            btn_fps.clicked.connect(lambda: self._show_fps_menu(btn_fps))
+            row.addWidget(btn_fps)
 
             if self.fmt == "mp4" and sys.platform.startswith("linux"):
-                amode = self.audio_modes[self.audio_idx]
-                btn_audio = self._make_btn(
-                    RECORD_AUDIO_LABELS[amode],
-                    "Chọn nguồn âm thanh (Tắt / Hệ thống / Mic)",
-                )
-                btn_audio.clicked.connect(self._cycle_audio)
-                self.layout_box.addWidget(btn_audio)
+                btn_audio = self._make_btn(self._audio_button_label(), "Chọn nguồn âm thanh (tự kiểm tra mic)")
+                btn_audio.clicked.connect(lambda: self._show_audio_menu(btn_audio))
+                row.addWidget(btn_audio)
+
+            row.addWidget(self._make_vsep())
+
+            delay_lbl = "3s" if self.countdown_enabled else "0s"
+            delay_tip = "Đang bật đếm ngược 3 giây trước khi quay" if self.countdown_enabled else "Bật đếm ngược 3 giây trước khi quay"
+            btn_delay = self._make_btn(delay_lbl, delay_tip, "btnDelayOn" if self.countdown_enabled else "btnDelayOff")
+            btn_delay.clicked.connect(self._toggle_countdown)
+            row.addWidget(btn_delay)
+
+            btn_resel = self._make_btn("↺", "Chọn lại vùng quay", "btnIcon")
+            btn_resel.clicked.connect(self._reselect_region)
+            row.addWidget(btn_resel)
 
             dim = QLabel(f"{self.target_rect.width()}×{self.target_rect.height()}")
-            dim.setStyleSheet("color: rgba(244,244,250,0.65); font-size: 11px; font-weight: normal;")
-            self.layout_box.addWidget(dim)
+            dim.setObjectName("meta")
+            dim.setToolTip("Kéo cạnh/góc khung để đổi kích thước · Giữ Shift + kéo cạnh để dời khung")
+            self.lbl_dim = dim
+            row.addWidget(dim)
 
             btn_close = self._make_btn("✕", "Hủy (Esc)", "btnClose")
             btn_close.clicked.connect(self.cancel_and_quit)
-            self.layout_box.addWidget(btn_close)
+            row.addWidget(btn_close)
+
+            self.layout_box.addLayout(row)
+
+        elif self.state == "countdown":
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            row.addWidget(self._make_grip())
+
+            lbl = QLabel(f"● Bắt đầu sau {self.countdown_left}s...")
+            lbl.setStyleSheet("color: #fbbf24; font-weight: bold;")
+            row.addWidget(lbl)
+
+            btn_now = self._make_btn("Quay ngay", "Bỏ qua đếm ngược (Enter)", "btnRec")
+            btn_now.clicked.connect(self._start_now_from_countdown)
+            row.addWidget(btn_now)
+
+            btn_cancel = self._make_btn("✕", "Hủy đếm ngược (Esc)", "btnClose")
+            btn_cancel.clicked.connect(self._cancel_countdown)
+            row.addWidget(btn_cancel)
+
+            self.layout_box.addLayout(row)
 
         elif self.state in ("recording", "paused"):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            row.addWidget(self._make_grip())
+
             self.lbl_status = QLabel()
             self.lbl_status.setMinimumWidth(68)
             self._update_timer_label()
-            self.layout_box.addWidget(self.lbl_status)
+            row.addWidget(self.lbl_status)
+
+            row.addWidget(self._make_vsep())
 
             btn_pause = self._make_btn(
                 "▶ Tiếp" if self.state == "paused" else "⏸ Tạm dừng",
-                "Tạm dừng / tiếp tục quay",
+                "Tạm dừng / tiếp tục (Space)",
             )
             btn_pause.clicked.connect(self.toggle_pause)
-            self.layout_box.addWidget(btn_pause)
+            row.addWidget(btn_pause)
 
-            btn_stop = self._make_btn("■ Dừng", "Dừng & lưu video (Enter)", "btnStop")
+            btn_stop = self._make_btn("■ Dừng && Lưu", "Dừng và lưu video (Enter)", "btnStop")
             btn_stop.clicked.connect(self.stop_and_save)
-            self.layout_box.addWidget(btn_stop)
+            row.addWidget(btn_stop)
 
-            btn_cancel = self._make_btn("✕", "Hủy & xóa bản quay", "btnClose")
-            btn_cancel.clicked.connect(self.cancel_and_quit)
-            self.layout_box.addWidget(btn_cancel)
+            row.addWidget(self._make_vsep())
+
+            if self._confirm_discard:
+                btn_cancel = self._make_btn("Bỏ?", "Bấm lần nữa để xóa bản quay", "btnDiscardConfirm")
+            else:
+                btn_cancel = self._make_btn("✕", "Hủy & bỏ bản quay", "btnClose")
+            btn_cancel.clicked.connect(self._on_click_discard)
+            row.addWidget(btn_cancel)
+
+            self.layout_box.addLayout(row)
 
         elif self.state == "exporting":
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            row.addWidget(self._make_grip())
             lbl = QLabel(f"Đang xuất {self.fmt.upper()}...")
-            lbl.setStyleSheet("color: #c084fc;")
-            self.layout_box.addWidget(lbl)
+            lbl.setStyleSheet("color: #c084fc; font-weight: bold;")
+            row.addWidget(lbl)
+            self.layout_box.addLayout(row)
 
         elif self.state == "done":
-            size_mb = 0.0
+            # Clean 2-row preview card
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            top.setSpacing(10)
+
+            if self.output_thumb is not None and not self.output_thumb.isNull():
+                thumb_lbl = QLabel()
+                thumb_lbl.setPixmap(self.output_thumb)
+                thumb_lbl.setFixedSize(self.output_thumb.size())
+                thumb_lbl.setStyleSheet("border: 1px solid rgba(255,255,255,0.16); border-radius: 6px;")
+                top.addWidget(thumb_lbl)
+
+            info_col = QVBoxLayout()
+            info_col.setContentsMargins(0, 0, 0, 0)
+            info_col.setSpacing(2)
+            fname = os.path.basename(self.output_path) or "video"
+            title_lbl = QLabel(fname)
+            title_lbl.setObjectName("title")
+            info_col.addWidget(title_lbl)
+
+            size_bytes = 0
             try:
-                size_mb = os.path.getsize(self.output_path) / (1024 * 1024)
+                size_bytes = os.path.getsize(self.output_path)
             except OSError:
                 pass
-            lbl = QLabel(f"Đã lưu ({size_mb:.1f} MB)")
-            lbl.setStyleSheet("color: #4ade80;")
-            self.layout_box.addWidget(lbl)
+            if size_bytes >= 1024 * 1024:
+                size_txt = f"{size_bytes / (1024 * 1024):.1f} MB"
+            else:
+                size_txt = f"{max(1, size_bytes // 1024)} KB" if size_bytes > 0 else "0 KB"
+            dur_txt = _format_duration(self.elapsed_sec)
+            meta_lbl = QLabel(f"Đã lưu · {dur_txt} · {size_txt} · {self.target_rect.width()}×{self.target_rect.height()}")
+            meta_lbl.setObjectName("meta")
+            info_col.addWidget(meta_lbl)
 
-            btn_open = self._make_btn("Mở")
-            btn_open.clicked.connect(lambda: open_path_with_default(self.output_path))
-            self.layout_box.addWidget(btn_open)
+            if self.upload_state == "uploading":
+                st = QLabel("Đang upload lấy link...")
+                st.setStyleSheet("color: #c084fc; font-size: 11px;")
+                info_col.addWidget(st)
+            elif self.upload_state == "done":
+                short_url = self.upload_url if len(self.upload_url) <= 46 else self.upload_url[:43] + "..."
+                st = QLabel(f"✓ Đã copy link ({self.upload_host}): {short_url}")
+                st.setObjectName("okText")
+                info_col.addWidget(st)
+            elif self.upload_state == "error":
+                st = QLabel(f"Upload lỗi: {self.upload_error[:52]}")
+                st.setObjectName("errText")
+                st.setToolTip(self.upload_error)
+                info_col.addWidget(st)
 
-            btn_dir = self._make_btn("Thư mục")
-            btn_dir.clicked.connect(lambda: open_path_with_default(os.path.dirname(self.output_path)))
-            self.layout_box.addWidget(btn_dir)
-
-            btn_copy = self._make_btn("Copy path")
-            btn_copy.clicked.connect(self._copy_output_path)
-            self.layout_box.addWidget(btn_copy)
-
-            btn_up = self._make_btn("Upload")
-            btn_up.clicked.connect(self._upload_output)
-            self.layout_box.addWidget(btn_up)
+            top.addLayout(info_col, 1)
 
             btn_close = self._make_btn("✕", "Đóng (Esc)", "btnClose")
             btn_close.clicked.connect(self.close_all)
-            self.layout_box.addWidget(btn_close)
+            top.addWidget(btn_close, 0, Qt.AlignTop)
+            self.layout_box.addLayout(top)
+
+            hsep = QWidget()
+            hsep.setFixedHeight(1)
+            hsep.setStyleSheet("background-color: rgba(255,255,255,0.12);")
+            self.layout_box.addWidget(hsep)
+
+            actions = QHBoxLayout()
+            actions.setContentsMargins(0, 0, 0, 0)
+            actions.setSpacing(6)
+
+            btn_open = self._make_btn("▶ Mở video", "Phát file video vừa quay", "btnPrimary")
+            btn_open.clicked.connect(lambda: open_path_with_default(self.output_path))
+            actions.addWidget(btn_open)
+
+            btn_dir = self._make_btn("Thư mục", "Mở thư mục chứa video")
+            btn_dir.clicked.connect(lambda: open_path_with_default(os.path.dirname(self.output_path)))
+            actions.addWidget(btn_dir)
+
+            copy_lbl = "✓ Đã copy" if self.copied_feedback else "Copy path"
+            btn_copy = self._make_btn(copy_lbl, "Copy đường dẫn file video")
+            btn_copy.clicked.connect(self._copy_output_path)
+            actions.addWidget(btn_copy)
+
+            if self.upload_state == "uploading":
+                btn_up = self._make_btn("Đang upload...")
+                btn_up.setEnabled(False)
+                actions.addWidget(btn_up)
+            elif self.upload_state == "done":
+                btn_open_link = self._make_btn("Mở link", "Mở link vừa upload trên trình duyệt")
+                btn_open_link.clicked.connect(lambda: open_path_with_default(self.upload_url))
+                actions.addWidget(btn_open_link)
+                btn_copy_link = self._make_btn("Copy link")
+                btn_copy_link.clicked.connect(self._copy_uploaded_url)
+                actions.addWidget(btn_copy_link)
+            elif self.upload_state == "error":
+                btn_retry = self._make_btn("Thử lại", "Thử upload lại")
+                btn_retry.clicked.connect(self._upload_output)
+                actions.addWidget(btn_retry)
+                btn_log = self._make_btn("Xem log", f"Mở {UPLOAD_LOG_PATH}")
+                btn_log.clicked.connect(lambda: open_path_with_default(UPLOAD_LOG_PATH))
+                actions.addWidget(btn_log)
+            else:
+                btn_up = self._make_btn("Upload link", "Tải video lên host & copy link tự động")
+                btn_up.clicked.connect(self._upload_output)
+                actions.addWidget(btn_up)
+
+            self.layout_box.addLayout(actions)
 
         self.layout_box.invalidate()
         self.layout_box.activate()
@@ -2823,30 +3395,18 @@ class RecordingControlBar(QWidget):
         if screen is None and app is not None:
             screen = app.primaryScreen()
         sgeom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-        bw, bh = max(120, self.width()), max(36, self.height())
-        x = int(clamp(self.target_rect.right() - bw + 4, sgeom.left() + 6, sgeom.right() - bw - 6))
-        y = self.target_rect.bottom() + 10
-        if y + bh > sgeom.bottom() - 6:
-            y = self.target_rect.top() - bh - 10
-        if y < sgeom.top() + 6:
-            y = int(clamp(sgeom.bottom() - bh - 16, sgeom.top() + 6, sgeom.bottom() - bh - 6))
-        self.move(x, y)
-
-    def _toggle_format(self) -> None:
-        self.fmt = "gif" if self.fmt == "mp4" else "mp4"
-        if self.fmt == "gif":
-            self.fps_idx = 0  # 15 fps default for crisp lightweight GIF
+        bw, bh = max(140, self.width()), max(38, self.height())
+        if self.state == "done":
+            x = int(clamp(self.target_rect.center().x() - bw / 2.0, sgeom.left() + 10, sgeom.right() - bw - 10))
+            y = int(clamp(self.target_rect.bottom() + 12, sgeom.top() + 10, sgeom.bottom() - bh - 10))
         else:
-            self.fps_idx = 1  # 30 fps default for MP4
-        self._rebuild_ui()
-
-    def _cycle_fps(self) -> None:
-        self.fps_idx = (self.fps_idx + 1) % len(RECORD_FPS_OPTIONS)
-        self._rebuild_ui()
-
-    def _cycle_audio(self) -> None:
-        self.audio_idx = (self.audio_idx + 1) % len(self.audio_modes)
-        self._rebuild_ui()
+            x = int(clamp(self.target_rect.right() - bw + 4, sgeom.left() + 8, sgeom.right() - bw - 8))
+            y = self.target_rect.bottom() + 12
+            if y + bh > sgeom.bottom() - 8:
+                y = self.target_rect.top() - bh - 12
+            if y < sgeom.top() + 8:
+                y = int(clamp(sgeom.bottom() - bh - 16, sgeom.top() + 8, sgeom.bottom() - bh - 8))
+        self.move(x, y)
 
     def _update_timer_label(self) -> None:
         if not hasattr(self, "lbl_status"):
@@ -2854,10 +3414,7 @@ class RecordingControlBar(QWidget):
         total = self.elapsed_sec
         if self.state == "recording":
             total += max(0.0, time.monotonic() - self._seg_started_at)
-        secs = int(total)
-        mins, rem = divmod(secs, 60)
-        hrs, mins = divmod(mins, 60)
-        ts = f"{hrs:02d}:{mins:02d}:{rem:02d}" if hrs else f"{mins:02d}:{rem:02d}"
+        ts = _format_duration(total)
         if self.state == "paused":
             self.lbl_status.setText(f"⏸ {ts}")
             self.lbl_status.setStyleSheet("color: #fbbf24; font-weight: bold;")
@@ -2879,6 +3436,64 @@ class RecordingControlBar(QWidget):
                 return
             self._blink_on = not self._blink_on
             self._update_timer_label()
+
+    def on_press_record(self) -> None:
+        if self.state != "ready":
+            return
+        if self.countdown_enabled:
+            self.state = "countdown"
+            self.countdown_left = 3
+            self.border.set_state("countdown")
+            self.move_tab.hide()
+            self._rebuild_ui()
+            self.countdown_timer.start(1000)
+        else:
+            self.start_recording()
+
+    def _on_countdown_tick(self) -> None:
+        self.countdown_left -= 1
+        if self.countdown_left <= 0:
+            self.countdown_timer.stop()
+            self.state = "ready"
+            self.start_recording()
+        else:
+            self._rebuild_ui()
+
+    def _start_now_from_countdown(self) -> None:
+        self.countdown_timer.stop()
+        self.state = "ready"
+        self.start_recording()
+
+    def _cancel_countdown(self) -> None:
+        self.countdown_timer.stop()
+        self.state = "ready"
+        self.border.set_state("ready")
+        self.move_tab.update_view(self.target_rect, "ready")
+        self.move_tab.show()
+        self._rebuild_ui()
+
+    def _on_click_discard(self) -> None:
+        total = self.elapsed_sec
+        if self.state == "recording":
+            total += max(0.0, time.monotonic() - self._seg_started_at)
+        if total < 3.0 or self._confirm_discard:
+            self.cancel_and_quit()
+            return
+        self._confirm_discard = True
+        self._rebuild_ui()
+        self.discard_reset_timer.start(2500)
+
+    def _reset_discard_confirm(self) -> None:
+        if self._confirm_discard:
+            self._confirm_discard = False
+            if self.state in ("recording", "paused"):
+                self._rebuild_ui()
+
+    def _reset_copy_feedback(self) -> None:
+        if self.copied_feedback:
+            self.copied_feedback = False
+            if self.state == "done":
+                self._rebuild_ui()
 
     def start_recording(self) -> None:
         if self.state != "ready":
@@ -2904,7 +3519,9 @@ class RecordingControlBar(QWidget):
         self.elapsed_sec = 0.0
         self._seg_started_at = time.monotonic()
         self._blink_on = True
+        self._confirm_discard = False
         self.border.set_state("recording")
+        self.move_tab.hide()
         self._rebuild_ui()
         self.timer.start(500)
 
@@ -2915,6 +3532,8 @@ class RecordingControlBar(QWidget):
             self.engine.stop_segment()
             self.state = "paused"
             self.border.set_state("paused")
+            self.move_tab.update_view(self.target_rect, "paused")
+            self.move_tab.show()
             self._rebuild_ui()
         elif self.state == "paused":
             fps = RECORD_FPS_OPTIONS[self.fps_idx]
@@ -2938,6 +3557,7 @@ class RecordingControlBar(QWidget):
             self._seg_started_at = time.monotonic()
             self._blink_on = True
             self.border.set_state("recording")
+            self.move_tab.hide()
             self._rebuild_ui()
             self.timer.start(500)
 
@@ -2945,11 +3565,14 @@ class RecordingControlBar(QWidget):
         if self.state not in ("recording", "paused"):
             return
         self.timer.stop()
+        self.discard_reset_timer.stop()
+        self._confirm_discard = False
         if self.state == "recording":
             self.elapsed_sec += max(0.0, time.monotonic() - self._seg_started_at)
             self.engine.stop_segment()
         self.state = "exporting"
         self.border.hide()
+        self.move_tab.hide()
         self._rebuild_ui()
 
         os.makedirs(SAVE_VIDEO_DIR, exist_ok=True)
@@ -2971,6 +3594,8 @@ class RecordingControlBar(QWidget):
             self.close_all()
             return
         self.output_path = result
+        self.output_thumb = _extract_video_thumbnail(result)
+        self.upload_state = "idle"
         self.state = "done"
         self._rebuild_ui()
         notify(APP_NAME, f"Đã lưu video: {result}")
@@ -2982,21 +3607,67 @@ class RecordingControlBar(QWidget):
             copy_text_linux(self.output_path)
         else:
             QApplication.clipboard().setText(self.output_path)
-        notify(APP_NAME, "Đã copy đường dẫn video")
+        self.copied_feedback = True
+        self._rebuild_ui()
+        self.copy_reset_timer.start(2000)
+
+    def _copy_uploaded_url(self) -> None:
+        if not self.upload_url:
+            return
+        if sys.platform.startswith("linux"):
+            copy_text_linux(self.upload_url)
+        else:
+            QApplication.clipboard().setText(self.upload_url)
+        notify(APP_NAME, "Đã copy link video")
 
     def _upload_output(self) -> None:
         if not self.output_path or not os.path.exists(self.output_path):
             return
-        spawn_detached(self_command("--upload-file", self.output_path))
-        self.close_all()
+        if self.upload_state == "uploading":
+            return
+        self.upload_state = "uploading"
+        self.upload_error = ""
+        self._rebuild_ui()
+
+        target = self.output_path
+        is_video = target.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".gif"))
+
+        def worker() -> None:
+            ok, res, host = upload_file_with_fallback(target, is_video=is_video)
+            self.upload_finished.emit(ok, res, host)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_upload_done(self, ok: bool, res: str, host: str) -> None:
+        if ok:
+            self.upload_state = "done"
+            self.upload_url = res
+            self.upload_host = host
+            if sys.platform.startswith("linux"):
+                copy_text_linux(res)
+            else:
+                QApplication.clipboard().setText(res)
+            notify(APP_NAME, f"Upload xong ({host}) & đã copy link: {res}")
+        else:
+            self.upload_state = "error"
+            self.upload_error = res
+            notify(APP_NAME, f"Upload thất bại: {res[:120]}")
+        self._rebuild_ui()
 
     def cancel_and_quit(self) -> None:
         self.timer.stop()
+        self.countdown_timer.stop()
+        self.discard_reset_timer.stop()
+        self.copy_reset_timer.stop()
         self.engine.cleanup()
         self.close_all()
 
     def close_all(self) -> None:
         self.timer.stop()
+        self.countdown_timer.stop()
+        self.discard_reset_timer.stop()
+        self.copy_reset_timer.stop()
+        self.move_tab.close()
         self.border.close()
         self.close()
         QApplication.quit()
@@ -3004,13 +3675,19 @@ class RecordingControlBar(QWidget):
     def keyPressEvent(self, event) -> None:
         key = event.key()
         if key == Qt.Key_Escape:
-            if self.state in ("ready", "done"):
+            if self.state == "countdown":
+                self._cancel_countdown()
+            elif self.state in ("ready", "done"):
                 self.cancel_and_quit()
         elif key in (Qt.Key_Return, Qt.Key_Enter):
             if self.state == "ready":
-                self.start_recording()
+                self.on_press_record()
+            elif self.state == "countdown":
+                self._start_now_from_countdown()
             elif self.state in ("recording", "paused"):
                 self.stop_and_save()
+        elif key == Qt.Key_Space and self.state in ("recording", "paused"):
+            self.toggle_pause()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
