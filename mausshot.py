@@ -578,7 +578,7 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 _USER_TAG = re.sub(r"[^A-Za-z0-9_]", "_", getpass.getuser() or "user")
 LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_instance_{_USER_TAG}.lock")
 TRAY_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_tray_{_USER_TAG}.lock")
@@ -3099,6 +3099,189 @@ def run_text_clipboard_server(text: str) -> None:
     app.exec_()
 
 
+UPLOAD_LOG_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_upload_{_USER_TAG}.log")
+
+
+def _log_upload(msg: str) -> None:
+    try:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(UPLOAD_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
+def _upload_via_curl(
+    curl_bin: str,
+    url: str,
+    form_fields: list[str],
+    timeout_sec: int,
+) -> tuple[bool, str]:
+    cmd = [
+        curl_bin, "-sS", "-L", "--http1.1",
+        "--max-time", str(timeout_sec),
+        "-A", f"MausShot/{APP_VERSION}",
+        "-w", "\n__HTTP__%{http_code}",
+    ]
+    for fld in form_fields:
+        cmd += ["-F", fld]
+    cmd.append(url)
+    kwargs: dict = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "timeout": timeout_sec + 10,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        res = subprocess.run(cmd, **kwargs)
+        out = (res.stdout or "")
+        err = (res.stderr or "").strip()
+        http_code = ""
+        if "\n__HTTP__" in out:
+            body, http_code = out.rsplit("\n__HTTP__", 1)
+            body = body.strip()
+            http_code = http_code.strip()
+        else:
+            body = out.strip()
+        if res.returncode != 0:
+            return False, err or f"curl exit {res.returncode}"
+        if http_code and not http_code.startswith("2"):
+            return False, f"HTTP {http_code} ({body[:100]})"
+        return True, body
+    except Exception as e:
+        return False, str(e)
+
+
+def _upload_via_urllib(
+    endpoint: str,
+    fields: list[tuple[str, str]],
+    file_field: str,
+    file_path: str,
+    timeout_sec: int,
+) -> tuple[bool, str]:
+    try:
+        boundary = f"----MausShotBoundary{uuid.uuid4().hex}"
+        chunks: list[bytes] = []
+        for k, v in fields:
+            chunks.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n".encode("utf-8")
+            )
+        fname = os.path.basename(file_path) or "upload.bin"
+        safe_fname = fname.replace('"', "_")
+        ctype = mimetypes.guess_type(safe_fname)[0] or "application/octet-stream"
+        with open(file_path, "rb") as f:
+            raw_bytes = f.read()
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_fname}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n".encode("utf-8")
+        )
+        chunks.append(raw_bytes)
+        chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(chunks)
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": f"MausShot/{APP_VERSION}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return True, resp.read().decode("utf-8", errors="replace").strip()
+    except Exception as e:
+        return False, str(e)
+
+
+def upload_file_with_fallback(file_path: str, is_video: bool) -> tuple[bool, str, str]:
+    """Stream-upload a file using curl (fallback urllib) across multiple hosts.
+
+    Returns (ok, url_or_error, host_name).
+    """
+    import json
+
+    file_size = os.path.getsize(file_path)
+    timeout_sec = 300 if is_video else 30
+    curl_bin = shutil.which("curl")
+    if sys.platform == "win32" and not curl_bin:
+        win_curl = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "curl.exe")
+        if os.path.exists(win_curl):
+            curl_bin = win_curl
+
+    # Ordered by permanence and size limit; tmpfiles.org uses a completely separate domain/CDN.
+    hosts: list[dict] = []
+    if file_size <= 200 * 1024 * 1024:
+        hosts.append({
+            "name": "catbox.moe",
+            "url": "https://catbox.moe/user/api.php",
+            "fields": [("reqtype", "fileupload")],
+            "file_field": "fileToUpload",
+            "parser": "plain",
+        })
+    if file_size <= 1024 * 1024 * 1024:
+        hosts.append({
+            "name": "litterbox.catbox.moe (72h)",
+            "url": "https://litterbox.catbox.moe/resources/internals/api.php",
+            "fields": [("reqtype", "fileupload"), ("time", "72h")],
+            "file_field": "fileToUpload",
+            "parser": "plain",
+        })
+    if file_size <= 100 * 1024 * 1024:
+        hosts.append({
+            "name": "tmpfiles.org",
+            "url": "https://tmpfiles.org/api/v1/upload",
+            "fields": [],
+            "file_field": "file",
+            "parser": "tmpfiles",
+        })
+
+    if not hosts:
+        return False, "File lớn hơn 1 GB (vượt giới hạn host miễn phí).", ""
+
+    errors: list[str] = []
+    for h in hosts:
+        if curl_bin:
+            form_fields = [f"{k}={v}" for k, v in h["fields"]]
+            # Escape commas/semicolons not needed for @path in curl -F when quoting isn't used; pass list safely.
+            form_fields.append(f'{h["file_field"]}=@{file_path}')
+            ok, raw = _upload_via_curl(curl_bin, h["url"], form_fields, timeout_sec)
+        else:
+            ok, raw = _upload_via_urllib(h["url"], h["fields"], h["file_field"], file_path, timeout_sec)
+
+        if not ok:
+            err_msg = f"{h['name']}: {raw[:160]}"
+            _log_upload(f"FAIL {err_msg}")
+            errors.append(err_msg)
+            continue
+
+        link = ""
+        if h["parser"] == "tmpfiles":
+            try:
+                data = json.loads(raw)
+                cand = str(data.get("data", {}).get("url", "")).strip()
+                if cand.startswith("http"):
+                    link = cand
+            except Exception:
+                pass
+        elif raw.startswith("http://") or raw.startswith("https://"):
+            link = raw.splitlines()[0].strip()
+
+        if link:
+            _log_upload(f"OK {h['name']} ({file_size} bytes) -> {link}")
+            return True, link, h["name"]
+
+        err_msg = f"{h['name']}: phản hồi lạ ({raw[:100]})"
+        _log_upload(f"BAD_RESP {err_msg}")
+        errors.append(err_msg)
+
+    return False, " | ".join(errors) if errors else "Không có host upload khả dụng.", ""
+
+
 def run_upload(file_path: str, delete_after: bool = True) -> None:
     app = QApplication(sys.argv)
     if os.path.exists(ICON_PATH):
@@ -3107,42 +3290,17 @@ def run_upload(file_path: str, delete_after: bool = True) -> None:
         notify(APP_NAME, f"Không tìm thấy file: {file_path}")
         return
     file_size = os.path.getsize(file_path)
-    if file_size > 200 * 1024 * 1024:
-        notify(APP_NAME, "File lớn hơn 200 MB (giới hạn catbox.moe).")
+    if file_size == 0:
+        notify(APP_NAME, "File rỗng, không thể upload.")
+        return
+    if file_size > 1024 * 1024 * 1024:
+        notify(APP_NAME, "File lớn hơn 1 GB (vượt giới hạn upload miễn phí).")
         return
     is_video = file_path.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".gif"))
     notify(APP_NAME, "Đang upload video..." if is_video else "Đang upload ảnh...")
-    url = ""
-    try:
-        boundary = f"----MausShotBoundary{uuid.uuid4().hex}"
-        with open(file_path, "rb") as f:
-            raw_bytes = f.read()
-        fname = os.path.basename(file_path) or ("video.mp4" if is_video else "screenshot.png")
-        ctype = mimetypes.guess_type(fname)[0] or ("video/mp4" if is_video else "image/png")
-        parts = [
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="reqtype"\r\n\r\n'
-            f"fileupload\r\n".encode("utf-8"),
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="fileToUpload"; filename="{fname}"\r\n'
-            f"Content-Type: {ctype}\r\n\r\n".encode("utf-8"),
-            raw_bytes,
-            f"\r\n--{boundary}--\r\n".encode("utf-8"),
-        ]
-        body = b"".join(parts)
-        req = urllib.request.Request(
-            "https://catbox.moe/user/api.php",
-            data=body,
-            headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": f"MausShot/{APP_VERSION}",
-            },
-            method="POST",
-        )
-        timeout_sec = 120 if is_video else 20
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            url = resp.read().decode("utf-8", errors="replace").strip()
-    except Exception as e:
+
+    ok, result, host_name = upload_file_with_fallback(file_path, is_video=is_video)
+    if not ok:
         if delete_after:
             os.makedirs(SAVE_DIR, exist_ok=True)
             ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -3151,43 +3309,42 @@ def run_upload(file_path: str, delete_after: bool = True) -> None:
                 os.replace(file_path, fallback)
             except OSError:
                 pass
-            notify(APP_NAME, f"Upload thất bại ({e}). Đã lưu local: {fallback}")
+            notify(APP_NAME, f"Upload thất bại ({result[:140]}). Đã lưu: {fallback}")
         else:
-            notify(APP_NAME, f"Upload thất bại ({e}). File vẫn giữ ở: {file_path}")
+            notify(APP_NAME, f"Upload thất bại ({result[:140]}). Xem log: {UPLOAD_LOG_PATH}")
         return
 
+    url = result
     if delete_after:
         try:
             os.remove(file_path)
         except OSError:
             pass
 
-    if url.startswith("http"):
-        notify(APP_NAME, f"Upload xong & đã copy link: {url}")
-        if is_wayland() and shutil.which("wl-copy"):
-            copy_text_linux(url)
-            QTimer.singleShot(300, app.quit)
-            app.exec_()
-            return
-        cb = app.clipboard()
-        cb.setText(url)
-        if sys.platform.startswith("linux"):
-            state = {"seen_first": False}
+    note_suffix = f" ({host_name})" if host_name != "catbox.moe" else ""
+    notify(APP_NAME, f"Upload xong{note_suffix} & đã copy link: {url}")
+    if is_wayland() and shutil.which("wl-copy"):
+        copy_text_linux(url)
+        QTimer.singleShot(300, app.quit)
+        app.exec_()
+        return
+    cb = app.clipboard()
+    cb.setText(url)
+    if sys.platform.startswith("linux"):
+        state = {"seen_first": False}
 
-            def on_data_changed() -> None:
-                if not state["seen_first"]:
-                    state["seen_first"] = True
-                    return
-                app.quit()
+        def on_data_changed() -> None:
+            if not state["seen_first"]:
+                state["seen_first"] = True
+                return
+            app.quit()
 
-            cb.dataChanged.connect(on_data_changed)
-            QTimer.singleShot(1800 * 1000, app.quit)
-            app.exec_()
-        else:
-            QTimer.singleShot(300, app.quit)
-            app.exec_()
+        cb.dataChanged.connect(on_data_changed)
+        QTimer.singleShot(1800 * 1000, app.quit)
+        app.exec_()
     else:
-        notify(APP_NAME, f"Upload lỗi phản hồi: {url[:80]}")
+        QTimer.singleShot(800, app.quit)
+        app.exec_()
 
 
 class PinWindow(QLabel):
