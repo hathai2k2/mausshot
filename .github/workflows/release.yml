@@ -79,6 +79,7 @@ jobs:
   build-macos:
     needs: meta
     runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -106,23 +107,61 @@ jobs:
           path: mausshot-v${{ needs.meta.outputs.version }}-macos-arm64.zip
 
   publish-release:
-    needs: [meta, build-linux, build-windows, build-macos]
+    needs: [meta, build-linux, build-windows]
+    if: always() && needs.build-linux.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: linux-packages
           path: release-artifacts
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: needs.build-windows.result == 'success'
+        with:
+          name: windows-package
+          path: release-artifacts
       - name: Generate SHA256SUMS
         run: |
           cd release-artifacts
           sha256sum * > SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           generate_release_notes: true
           files: release-artifacts/*
+
+  publish-macos:
+    needs: [meta, publish-release, build-macos]
+    if: needs.build-macos.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: windows-package
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-package
+          path: release-artifacts
+      - name: Update SHA256SUMS with macOS package
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+      - name: Attach macOS asset and updated checksums
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          files: |
+            release-artifacts/*macos-arm64.zip
+            release-artifacts/SHA256SUMS.txt
