@@ -7,6 +7,8 @@ import argparse
 import ctypes
 import datetime
 import getpass
+import hashlib
+import json
 import math
 import mimetypes
 import os
@@ -15,11 +17,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 
 # Early self-contained dispatch for Wayland ScreenCast Portal helper so it can run
 # under system /usr/bin/python3 (which has python3-gi/GStreamer) even when MausShot
@@ -580,6 +584,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -587,7 +592,13 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.0"
+GITHUB_REPO = os.environ.get("MAUSSHOT_UPDATE_REPO", "hathai2k2/mausshot")
+UPDATE_API_URL = os.environ.get(
+    "MAUSSHOT_UPDATE_API_URL",
+    f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+)
+UPDATE_CHECK_INTERVAL_SEC = max(60, int(os.environ.get("MAUSSHOT_UPDATE_INTERVAL_SEC", str(6 * 3600))))
 _USER_TAG = re.sub(r"[^A-Za-z0-9_]", "_", getpass.getuser() or "user")
 LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_instance_{_USER_TAG}.lock")
 TRAY_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"mausshot_tray_{_USER_TAG}.lock")
@@ -711,6 +722,12 @@ def build_app_icon() -> QIcon:
 def self_command(*extra_args: str) -> list[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable, *extra_args]
+    if sys.platform.startswith("linux"):
+        # Prefer the top-level wrapper (/usr/bin/mausshot or ~/.local/bin/mausshot)
+        # when available so newly installed user-runtime updates take effect immediately.
+        wrapper = shutil.which("mausshot")
+        if wrapper and os.path.exists(wrapper):
+            return [wrapper, *extra_args]
     return [sys.executable, os.path.abspath(__file__), *extra_args]
 
 
@@ -1181,6 +1198,11 @@ class MausShotOverlay(QWidget):
         self.toolbar_buttons: list[dict] = []
         self.palette_items: list[dict] = []
         self.palette_rect: QRectF | None = None
+        self.pending_update: dict | None = get_cached_pending_update(ignore_dismissed=False)
+        self.update_btn_rect: QRectF | None = None
+        self.update_close_rect: QRectF | None = None
+        self.update_hover: str | None = None
+        maybe_spawn_bg_update_check()
 
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -1383,7 +1405,7 @@ class MausShotOverlay(QWidget):
 
     def update_cursor(self) -> None:
         pt = self.mouse_pos
-        if self.hover_btn or self.hit_palette(pt):
+        if self.update_hover is not None or self.hover_btn or self.hit_palette(pt):
             self.setCursor(Qt.PointingHandCursor)
         elif self.has_selection and self.sel:
             h = self.hit_handle(pt)
@@ -1567,6 +1589,89 @@ class MausShotOverlay(QWidget):
             painter.setPen(QColor(245, 245, 250))
             painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, hint)
 
+        self._draw_update_banner(painter)
+
+    def _draw_update_banner(self, painter: QPainter) -> None:
+        self.update_btn_rect = None
+        self.update_close_rect = None
+        if not self.pending_update or self.drag_mode is not None:
+            return
+        new_ver = self.pending_update.get("latest_version", "")
+        if not new_ver:
+            return
+
+        anchor_pt = self.sel.center() if (self.has_selection and self.sel) else self.mouse_pos
+        mon = self.monitor_for_point(anchor_pt)
+
+        lbl_font = QFont("Sans Serif", 9, QFont.Bold)
+        btn_font = QFont("Sans Serif", 9, QFont.Bold)
+        fm_lbl = QFontMetrics(lbl_font)
+        fm_btn = QFontMetrics(btn_font)
+
+        msg_text = f"Đã có MausShot v{new_ver}"
+        cta_text = "⬆ Cập nhật ngay"
+        msg_w = fm_lbl.horizontalAdvance(msg_text)
+        cta_w = fm_btn.horizontalAdvance(cta_text) + 20
+        close_w = 24
+        pill_h = max(fm_lbl.height(), fm_btn.height()) + 16
+        pill_w = 14 + 10 + msg_w + 12 + cta_w + 6 + close_w + 10
+
+        px = clamp(mon.x() + (mon.width() - pill_w) / 2.0, mon.x() + 8, mon.x() + mon.width() - pill_w - 8)
+        py = float(mon.y() + 14)
+        pill_rect = QRectF(px, py, pill_w, pill_h)
+        if self.has_selection and self.sel and self.sel.adjusted(-10, -10, 10, 10).intersects(pill_rect):
+            alt_py = float(mon.y() + mon.height() - pill_h - 16)
+            alt_rect = QRectF(px, alt_py, pill_w, pill_h)
+            if not self.sel.adjusted(-10, -10, 10, 10).intersects(alt_rect):
+                py = alt_py
+                pill_rect = alt_rect
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(QPen(QColor(168, 85, 247, 195), 1.3))
+        painter.setBrush(QColor(22, 22, 30, 244))
+        painter.drawRoundedRect(pill_rect, 10, 10)
+
+        # Green indicator dot
+        dot_y = py + pill_h / 2.0
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(74, 222, 128))
+        painter.drawEllipse(QPointF(px + 15, dot_y), 4.0, 4.0)
+
+        # Version label
+        painter.setFont(lbl_font)
+        painter.setPen(QColor(246, 246, 252))
+        text_rect = QRectF(px + 25, py, msg_w + 2, pill_h)
+        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, msg_text)
+
+        # Primary 1-click update button
+        btn_h = pill_h - 10
+        btn_x = text_rect.right() + 10
+        btn_y = py + 5
+        btn_rect = QRectF(btn_x, btn_y, cta_w, btn_h)
+        self.update_btn_rect = btn_rect
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(147, 51, 234) if self.update_hover == "install" else QColor(124, 58, 237))
+        painter.drawRoundedRect(btn_rect, 6, 6)
+        painter.setFont(btn_font)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(btn_rect, Qt.AlignCenter, cta_text)
+
+        # Dismiss button
+        cls_rect = QRectF(btn_rect.right() + 6, btn_y, close_w, btn_h)
+        self.update_close_rect = cls_rect
+        if self.update_hover == "dismiss":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 36))
+            painter.drawRoundedRect(cls_rect, 6, 6)
+        painter.setPen(QColor(210, 210, 225) if self.update_hover == "dismiss" else QColor(160, 160, 178))
+        painter.drawText(cls_rect, Qt.AlignCenter, "✕")
+        painter.restore()
+
+    def action_open_updater(self) -> None:
+        spawn_detached(self_command("--update-gui", "--auto-install"))
+        self.close_app()
+
     def start_inline_text(self, pos: QPointF) -> None:
         self.commit_inline_text()
         ed = InlineTextEditor(self, pos, self.current_color, STROKE_SIZES[self.current_size_idx])
@@ -1597,6 +1702,20 @@ class MausShotOverlay(QWidget):
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton and self.has_selection and self.sel:
             pt = QPointF(event.pos())
+
+        if self.pending_update and self.drag_mode is None:
+            if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
+                self.action_open_updater()
+                return
+            if self.update_close_rect is not None and self.update_close_rect.contains(pt):
+                dismiss_cached_update(str(self.pending_update.get("latest_version", "")))
+                self.pending_update = None
+                self.update_btn_rect = None
+                self.update_close_rect = None
+                self.update_hover = None
+                self.update_cursor()
+                self.update()
+                return
             if self.active_tool is None and self.sel.contains(pt) and not self.hit_button(pt):
                 self.action_copy()
 
@@ -1612,6 +1731,20 @@ class MausShotOverlay(QWidget):
             return
 
         pt = QPointF(event.pos())
+
+        if self.pending_update and self.drag_mode is None:
+            if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
+                self.action_open_updater()
+                return
+            if self.update_close_rect is not None and self.update_close_rect.contains(pt):
+                dismiss_cached_update(str(self.pending_update.get("latest_version", "")))
+                self.pending_update = None
+                self.update_btn_rect = None
+                self.update_close_rect = None
+                self.update_hover = None
+                self.update_cursor()
+                self.update()
+                return
 
         if self.show_palette:
             pitem = self.hit_palette(pt)
@@ -1682,6 +1815,20 @@ class MausShotOverlay(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         pt = QPointF(event.pos())
+
+        if self.pending_update and self.drag_mode is None:
+            if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
+                self.action_open_updater()
+                return
+            if self.update_close_rect is not None and self.update_close_rect.contains(pt):
+                dismiss_cached_update(str(self.pending_update.get("latest_version", "")))
+                self.pending_update = None
+                self.update_btn_rect = None
+                self.update_close_rect = None
+                self.update_hover = None
+                self.update_cursor()
+                self.update()
+                return
         self.mouse_pos = pt
 
         if self.drag_mode == "creating":
@@ -1732,11 +1879,21 @@ class MausShotOverlay(QWidget):
             return
 
         old_hover = self.hover_btn
-        self.hover_btn = self.hit_button(pt) if self.has_selection else None
+        old_upd_hover = self.update_hover
+        self.update_hover = None
+        if self.pending_update and self.drag_mode is None:
+            if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
+                self.update_hover = "install"
+            elif self.update_close_rect is not None and self.update_close_rect.contains(pt):
+                self.update_hover = "dismiss"
+        self.hover_btn = self.hit_button(pt) if (self.has_selection and self.update_hover is None) else None
         self.update_cursor()
-        if (old_hover is None) != (self.hover_btn is None) or (
-            old_hover and self.hover_btn and old_hover["id"] != self.hover_btn["id"]
-        ) or not self.has_selection:
+        if (
+            old_upd_hover != self.update_hover
+            or (old_hover is None) != (self.hover_btn is None)
+            or (old_hover and self.hover_btn and old_hover["id"] != self.hover_btn["id"])
+            or not self.has_selection
+        ):
             self.update()
 
     def mouseReleaseEvent(self, event) -> None:
@@ -2980,6 +3137,8 @@ class RecordingControlBar(QWidget):
             "QPushButton#btnStop:hover { background: #9333ea; }"
             "QPushButton#btnDelayOn { background: rgba(245,158,11,0.24); color: #fbbf24; border: 1px solid rgba(251,191,36,0.45); padding: 4px 7px; font-size: 11px; }"
             "QPushButton#btnDelayOff { background: rgba(255,255,255,0.07); color: rgba(244,244,250,0.68); padding: 4px 7px; font-size: 11px; }"
+            "QPushButton#btnUpdatePill { background: rgba(124,58,237,0.28); color: #e9d5ff; border: 1px solid rgba(168,85,247,0.62); padding: 4px 8px; font-size: 11px; }"
+            "QPushButton#btnUpdatePill:hover { background: #7c3aed; color: #ffffff; }"
             "QPushButton#btnIcon { background: rgba(255,255,255,0.08); color: rgba(244,244,250,0.86); padding: 5px 8px; font-size: 12px; }"
             "QPushButton#btnClose { background: transparent; color: rgba(248,113,113,0.92); padding: 5px 8px; }"
             "QPushButton#btnClose:hover { background: rgba(239,68,68,0.22); color: #fecaca; }"
@@ -3015,6 +3174,7 @@ class RecordingControlBar(QWidget):
         self.upload_finished.connect(self._on_upload_done)
         self.border.rect_changed.connect(self._on_border_rect_changed)
         self.move_tab.dragged.connect(self._on_move_tab_dragged)
+        maybe_spawn_bg_update_check()
 
         self._rebuild_ui()
         self.border.show()
@@ -3151,6 +3311,13 @@ class RecordingControlBar(QWidget):
         spawn_detached(self_command("--record"))
         self.close_all()
 
+    def _launch_updater_from_bar(self) -> None:
+        self.timer.stop()
+        self.countdown_timer.stop()
+        self.engine.cleanup()
+        spawn_detached(self_command("--update-gui", "--auto-install"))
+        self.close_all()
+
     def _rebuild_ui(self) -> None:
         self._clear_layout_recursive(self.layout_box)
 
@@ -3205,6 +3372,17 @@ class RecordingControlBar(QWidget):
             dim.setToolTip("Kéo cạnh/góc khung để đổi kích thước · Giữ Shift + kéo cạnh để dời khung")
             self.lbl_dim = dim
             row.addWidget(dim)
+
+            pending_upd = get_cached_pending_update(ignore_dismissed=False)
+            if pending_upd and pending_upd.get("latest_version"):
+                u_ver = pending_upd["latest_version"]
+                btn_upd = self._make_btn(
+                    f"⬆ v{u_ver}",
+                    f"Đã có MausShot v{u_ver} — Bấm để cập nhật ngay",
+                    "btnUpdatePill",
+                )
+                btn_upd.clicked.connect(self._launch_updater_from_bar)
+                row.addWidget(btn_upd)
 
             btn_close = self._make_btn("✕", "Hủy (Esc)", "btnClose")
             btn_close.clicked.connect(self.cancel_and_quit)
@@ -4490,10 +4668,961 @@ def setup_gnome_keybind() -> tuple[bool, str]:
             subprocess.run(["gsettings", "set", alt_schema, "name", "MausShot (Ctrl+Alt+S)"], check=True)
             subprocess.run(["gsettings", "set", alt_schema, "command", cmd_target], check=True)
             subprocess.run(["gsettings", "set", alt_schema, "binding", "<Ctrl><Alt>s"], check=True)
+            setup_linux_update_timer(cmd_target)
             return True, f"Đã gán phím PrtSc và Ctrl+Alt+S -> {cmd_target}"
+        setup_linux_update_timer(cmd_target)
         return True, f"Đã gán phím PrtSc -> {cmd_target}"
     except Exception as e:
         return False, f"Không gán được phím PrtSc: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Cross-Platform Update Checker & 1-Click Updater (MausBot-style)
+# ---------------------------------------------------------------------------
+
+
+def _parse_version_tuple(ver_str: str) -> tuple[int, ...]:
+    cleaned = (ver_str or "").strip().lstrip("vV")
+    nums = [int(x) for x in re.findall(r"\d+", cleaned)]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer_version(candidate: str, current: str = APP_VERSION) -> bool:
+    c_tup = _parse_version_tuple(candidate)
+    cur_tup = _parse_version_tuple(current)
+    max_len = max(len(c_tup), len(cur_tup))
+    c_pad = c_tup + (0,) * (max_len - len(c_tup))
+    cur_pad = cur_tup + (0,) * (max_len - len(cur_tup))
+    return c_pad > cur_pad
+
+
+def _update_state_path() -> str:
+    override = os.environ.get("MAUSSHOT_UPDATE_STATE_PATH", "").strip()
+    if override:
+        return override
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "MausShot", "update_state.json")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/MausShot/update_state.json")
+    cache_root = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(cache_root, "mausshot", "update_state.json")
+
+
+def _linux_runtime_dir() -> str:
+    override = os.environ.get("MAUSSHOT_RUNTIME_DIR", "").strip()
+    if override:
+        return override
+    data_root = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(data_root, "mausshot-runtime")
+
+
+def _read_update_state() -> dict:
+    path = _update_state_path()
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _write_update_state(state: dict) -> None:
+    path = _update_state_path()
+    try:
+        parent = os.path.dirname(path)
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        pass
+
+
+def get_cached_pending_update(ignore_dismissed: bool = False) -> dict | None:
+    state = _read_update_state()
+    latest = str(state.get("latest_version", "")).strip().lstrip("vV")
+    asset_url = str(state.get("asset_url", "")).strip()
+    if not latest or not asset_url:
+        return None
+    if not is_newer_version(latest, APP_VERSION):
+        return None
+    if not ignore_dismissed and str(state.get("dismissed_version", "")).strip().lstrip("vV") == latest:
+        return None
+    return state
+
+
+def dismiss_cached_update(version: str) -> None:
+    ver = (version or "").strip().lstrip("vV")
+    if not ver:
+        return
+    state = _read_update_state()
+    state["dismissed_version"] = ver
+    _write_update_state(state)
+
+
+def clear_pending_update_for_version(version: str = APP_VERSION) -> None:
+    ver = (version or APP_VERSION).strip().lstrip("vV")
+    state = _read_update_state()
+    state["notified_version"] = ver
+    if not is_newer_version(str(state.get("latest_version", "")), ver):
+        state["latest_version"] = ver
+    _write_update_state(state)
+
+
+def _http_get_bytes(url: str, timeout: int = 20) -> bytes:
+    if shutil.which("curl"):
+        try:
+            res = subprocess.run(
+                [
+                    "curl",
+                    "-fsSL",
+                    "--http1.1",
+                    "--connect-timeout",
+                    "8",
+                    "--max-time",
+                    str(timeout),
+                    "-H",
+                    f"User-Agent: MausShot/{APP_VERSION}",
+                    url,
+                ],
+                capture_output=True,
+                timeout=timeout + 5,
+            )
+            if res.returncode == 0 and res.stdout:
+                return res.stdout
+        except Exception:
+            pass
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"MausShot/{APP_VERSION}",
+            "Accept": "application/vnd.github+json, */*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _http_download_file(url: str, dest_path: str, progress_cb=None, timeout: int = 120) -> None:
+    # Try streaming with urllib first for smooth byte progress; fallback to curl for OS TLS compatibility.
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"MausShot/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            with open(dest_path, "wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(downloaded, total)
+        if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
+            return
+    except Exception:
+        pass
+
+    if shutil.which("curl"):
+        res = subprocess.run(
+            [
+                "curl",
+                "-fsSL",
+                "--http1.1",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                str(timeout),
+                "-H",
+                f"User-Agent: MausShot/{APP_VERSION}",
+                "-o",
+                dest_path,
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 10,
+        )
+        if res.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
+            if progress_cb is not None:
+                sz = os.path.getsize(dest_path)
+                progress_cb(sz, sz)
+            return
+        err = (res.stderr or "").strip() or f"curl mã lỗi {res.returncode}"
+        raise RuntimeError(f"Không tải được gói cập nhật ({err}).")
+
+    raise RuntimeError("Không tải được gói cập nhật từ GitHub Releases.")
+
+
+def _select_platform_asset(assets: list[dict]) -> tuple[str, str, str]:
+    if sys.platform == "win32":
+        suffix = "-windows-x64.zip"
+    elif sys.platform == "darwin":
+        suffix = "-macos-arm64.zip"
+    else:
+        suffix = "-linux.tar.gz"
+
+    asset_name = ""
+    asset_url = ""
+    sha256_url = ""
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name", ""))
+        burl = str(a.get("browser_download_url", ""))
+        if not name or not burl:
+            continue
+        if name == "SHA256SUMS.txt":
+            sha256_url = burl
+        elif name.endswith(suffix) and not asset_url:
+            asset_name = name
+            asset_url = burl
+    return asset_name, asset_url, sha256_url
+
+
+def check_for_update_online(notify_if_new: bool = False) -> dict:
+    prev = _read_update_state()
+    now = time.time()
+    try:
+        raw = _http_get_bytes(UPDATE_API_URL, timeout=18)
+        rel = json.loads(raw.decode("utf-8", errors="replace"))
+        tag_name = str(rel.get("tag_name", "")).strip()
+        latest_ver = tag_name.lstrip("vV")
+        html_url = str(rel.get("html_url", "")).strip() or f"https://github.com/{GITHUB_REPO}/releases"
+        notes = str(rel.get("body", "") or "").strip()
+        asset_name, asset_url, sha256_url = _select_platform_asset(rel.get("assets") or [])
+
+        # Only advertise an update once the current OS's package asset is actually attached.
+        has_pkg = bool(latest_ver and asset_url)
+        newer = bool(has_pkg and is_newer_version(latest_ver, APP_VERSION))
+
+        state = {
+            "checked_at": now if (has_pkg or not is_newer_version(latest_ver, APP_VERSION)) else prev.get("checked_at", 0),
+            "latest_version": latest_ver if has_pkg else prev.get("latest_version", APP_VERSION),
+            "tag_name": tag_name,
+            "html_url": html_url,
+            "asset_name": asset_name,
+            "asset_url": asset_url,
+            "sha256_url": sha256_url,
+            "release_notes": notes[:1200],
+            "dismissed_version": prev.get("dismissed_version", ""),
+            "notified_version": prev.get("notified_version", ""),
+        }
+
+        if newer and notify_if_new and state.get("notified_version") != latest_ver:
+            state["notified_version"] = latest_ver
+            notify(
+                APP_NAME,
+                f"Đã có bản mới v{latest_ver} (đang dùng v{APP_VERSION}) — Mở MausShot bấm 'Cập nhật ngay'!",
+            )
+
+        _write_update_state(state)
+        return {
+            "ok": True,
+            "has_update": newer,
+            "current_version": APP_VERSION,
+            "latest_version": latest_ver or APP_VERSION,
+            "asset_name": asset_name,
+            "asset_url": asset_url,
+            "sha256_url": sha256_url,
+            "html_url": html_url,
+            "release_notes": notes[:1200],
+            "pending_asset": bool(latest_ver and is_newer_version(latest_ver, APP_VERSION) and not asset_url),
+        }
+    except Exception as e:
+        prev["checked_at"] = now - UPDATE_CHECK_INTERVAL_SEC + 900  # retry after 15m on network error
+        _write_update_state(prev)
+        return {
+            "ok": False,
+            "has_update": False,
+            "current_version": APP_VERSION,
+            "latest_version": APP_VERSION,
+            "error": str(e),
+        }
+
+
+def maybe_spawn_bg_update_check() -> None:
+    if os.environ.get("MAUSSHOT_DISABLE_AUTO_CHECK", "") == "1":
+        return
+    try:
+        state = _read_update_state()
+        last_chk = float(state.get("checked_at") or 0.0)
+        now = time.time()
+        if now - last_chk < UPDATE_CHECK_INTERVAL_SEC:
+            return
+        state["checked_at"] = now
+        _write_update_state(state)
+        spawn_detached(self_command("--bg-check-update"))
+    except Exception:
+        pass
+
+
+def verify_file_sha256(file_path: str, asset_name: str, sha256_url: str) -> tuple[bool, str]:
+    if not sha256_url:
+        return True, "Bỏ qua SHA-256 (release không đính kèm SHA256SUMS.txt)."
+    try:
+        sums_text = _http_get_bytes(sha256_url, timeout=18).decode("utf-8", errors="replace")
+    except Exception as e:
+        return False, f"Không tải được SHA256SUMS.txt để đối chiếu an toàn: {e}"
+
+    expected = ""
+    for line in sums_text.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, fname = parts[0].strip().lower(), os.path.basename(parts[1].strip().lstrip("*"))
+        if fname == asset_name and re.fullmatch(r"[0-9a-f]{64}", digest):
+            expected = digest
+            break
+
+    if not expected:
+        return False, f"Không tìm thấy mã SHA-256 của {asset_name} trong SHA256SUMS.txt."
+
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    if actual != expected:
+        return False, f"Sai mã SHA-256 (tải lỗi hoặc gói bị thay đổi): {actual[:12]} != {expected[:12]}"
+    return True, f"SHA-256 hợp lệ ({actual[:12]}...)"
+
+
+def _safe_extract_tar_gz(tar_path: str, extract_dir: str) -> None:
+    abs_root = os.path.abspath(extract_dir)
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            dest = os.path.abspath(os.path.join(abs_root, member.name))
+            if not (dest == abs_root or dest.startswith(abs_root + os.sep)):
+                raise RuntimeError(f"Đường dẫn không an toàn trong gói tar: {member.name}")
+        tf.extractall(abs_root)
+
+
+def perform_update_install(update_info: dict, status_cb=None) -> tuple[bool, str, bool]:
+    """Download, verify SHA-256, and install the update across Linux / Windows / macOS.
+
+    Returns (ok, message, requires_exit_for_swap).
+    """
+    new_ver = str(update_info.get("latest_version", "")).strip().lstrip("vV")
+    asset_name = str(update_info.get("asset_name", "")).strip()
+    asset_url = str(update_info.get("asset_url", "")).strip()
+    sha256_url = str(update_info.get("sha256_url", "")).strip()
+
+    if not new_ver or not asset_url or not asset_name:
+        return False, "Thiếu thông tin gói cập nhật cho hệ điều hành này.", False
+
+    def report(msg: str, pct: int) -> None:
+        if status_cb is not None:
+            status_cb(msg, pct)
+
+    work_dir = tempfile.mkdtemp(prefix="mausshot_update_")
+    keep_work_dir = False
+    try:
+        pkg_path = os.path.join(work_dir, asset_name)
+        report(f"Đang tải {asset_name}...", 10)
+
+        def on_dl(done_b: int, total_b: int) -> None:
+            if total_b > 0:
+                pct = int(10 + min(58, (done_b * 58) / total_b))
+                mb_done = done_b / (1024 * 1024)
+                mb_tot = total_b / (1024 * 1024)
+                report(f"Đang tải v{new_ver} ({mb_done:.1f} / {mb_tot:.1f} MB)...", pct)
+
+        _http_download_file(asset_url, pkg_path, progress_cb=on_dl, timeout=180)
+
+        report("Đang kiểm tra mã toàn vẹn SHA-256...", 72)
+        ok_hash, hash_msg = verify_file_sha256(pkg_path, asset_name, sha256_url)
+        if not ok_hash:
+            return False, hash_msg, False
+
+        report(f"Đang cài đặt MausShot v{new_ver}...", 85)
+
+        if sys.platform.startswith("linux"):
+            extract_dir = os.path.join(work_dir, "extracted")
+            os.makedirs(extract_dir, exist_ok=True)
+            _safe_extract_tar_gz(pkg_path, extract_dir)
+
+            found_py = ""
+            found_svg = ""
+            for root_d, _dirs, files in os.walk(extract_dir):
+                if "mausshot.py" in files and not found_py:
+                    found_py = os.path.join(root_d, "mausshot.py")
+                if "mausshot.svg" in files and not found_svg:
+                    found_svg = os.path.join(root_d, "mausshot.svg")
+
+            if not found_py:
+                return False, "Gói cập nhật Linux không chứa mausshot.py.", False
+
+            with open(found_py, "r", encoding="utf-8", errors="replace") as f:
+                head_txt = f.read(4096)
+            if "APP_VERSION" not in head_txt and "MausShot" not in head_txt:
+                return False, "File mausshot.py tải về không hợp lệ.", False
+
+            runtime_dir = _linux_runtime_dir()
+            os.makedirs(runtime_dir, exist_ok=True)
+
+            def atomic_copy(src: str, dst: str, mode: int) -> None:
+                tmp_dst = f"{dst}.tmp.{os.getpid()}"
+                shutil.copy2(src, tmp_dst)
+                os.chmod(tmp_dst, mode)
+                os.replace(tmp_dst, dst)
+
+            atomic_copy(found_py, os.path.join(runtime_dir, "mausshot.py"), 0o755)
+            if found_svg:
+                atomic_copy(found_svg, os.path.join(runtime_dir, "mausshot.svg"), 0o644)
+            ver_tmp = os.path.join(runtime_dir, f"VERSION.tmp.{os.getpid()}")
+            with open(ver_tmp, "w", encoding="utf-8") as vf:
+                vf.write(f"{new_ver}\n")
+            os.replace(ver_tmp, os.path.join(runtime_dir, "VERSION"))
+
+            # If running from a non-git user-writable portable install, sync it directly too.
+            cur_dir = os.path.dirname(os.path.abspath(__file__))
+            if (
+                not cur_dir.startswith("/opt/")
+                and not cur_dir.startswith("/usr/")
+                and os.path.abspath(cur_dir) != os.path.abspath(runtime_dir)
+                and not os.path.exists(os.path.join(cur_dir, ".git"))
+                and os.access(cur_dir, os.W_OK)
+            ):
+                try:
+                    atomic_copy(found_py, os.path.join(cur_dir, "mausshot.py"), 0o755)
+                    if found_svg:
+                        atomic_copy(found_svg, os.path.join(cur_dir, "mausshot.svg"), 0o644)
+                    cver_tmp = os.path.join(cur_dir, f"VERSION.tmp.{os.getpid()}")
+                    with open(cver_tmp, "w", encoding="utf-8") as cvf:
+                        cvf.write(f"{new_ver}\n")
+                    os.replace(cver_tmp, os.path.join(cur_dir, "VERSION"))
+                except Exception:
+                    pass
+
+            clear_pending_update_for_version(new_ver)
+            report(f"Đã cập nhật xong lên v{new_ver}!", 100)
+            return True, f"Đã cập nhật thành công lên MausShot v{new_ver}!", False
+
+        if sys.platform == "win32":
+            extract_dir = os.path.join(work_dir, "extracted")
+            os.makedirs(extract_dir, exist_ok=True)
+            with zipfile.ZipFile(pkg_path, "r") as zf:
+                zf.extractall(extract_dir)
+            new_exe = ""
+            for root_d, _dirs, files in os.walk(extract_dir):
+                for fn in files:
+                    if fn.lower() == "mausshot.exe":
+                        new_exe = os.path.join(root_d, fn)
+                        break
+            if not new_exe:
+                return False, "Gói cập nhật Windows không chứa MausShot.exe.", False
+
+            if getattr(sys, "frozen", False):
+                target_exe = os.path.abspath(sys.executable)
+            else:
+                local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+                target_exe = os.path.join(local_app, "Programs", "MausShot", "MausShot.exe")
+            os.makedirs(os.path.dirname(target_exe), exist_ok=True)
+
+            ps_script = os.path.join(work_dir, "apply_update.ps1")
+            cur_pid = os.getpid()
+            with open(ps_script, "w", encoding="utf-8") as pf:
+                pf.write(
+                    "$ErrorActionPreference = 'SilentlyContinue'\n"
+                    f"$OldPid = {cur_pid}\n"
+                    "for ($i = 0; $i -lt 60; $i++) {\n"
+                    "  if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }\n"
+                    "  Start-Sleep -Milliseconds 250\n"
+                    "}\n"
+                    "Get-Process -Name 'MausShot' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\n"
+                    "Start-Sleep -Milliseconds 300\n"
+                    f"$Src = '{new_exe.replace(chr(39), chr(39)*2)}'\n"
+                    f"$Dst = '{target_exe.replace(chr(39), chr(39)*2)}'\n"
+                    "for ($r = 0; $r -lt 12; $r++) {\n"
+                    "  Copy-Item -Path $Src -Destination $Dst -Force\n"
+                    "  if ($?) { break }\n"
+                    "  Start-Sleep -Milliseconds 300\n"
+                    "}\n"
+                    f"Start-Process -FilePath $Dst -ArgumentList '--tray','--just-updated','{new_ver}'\n"
+                    "Start-Sleep -Seconds 1\n"
+                    f"Remove-Item -Path '{work_dir.replace(chr(39), chr(39)*2)}' -Recurse -Force\n"
+                )
+            clear_pending_update_for_version(new_ver)
+            keep_work_dir = True
+            spawn_detached(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    ps_script,
+                ]
+            )
+            report(f"Đã tải xong v{new_ver}, đang khởi động lại...", 100)
+            return True, f"Đã cập nhật lên v{new_ver} — MausShot đang tự khởi động lại.", True
+
+        if sys.platform == "darwin":
+            extract_dir = os.path.join(work_dir, "extracted")
+            os.makedirs(extract_dir, exist_ok=True)
+            res = subprocess.run(["ditto", "-x", "-k", pkg_path, extract_dir], capture_output=True)
+            if res.returncode != 0:
+                with zipfile.ZipFile(pkg_path, "r") as zf:
+                    zf.extractall(extract_dir)
+            new_app = os.path.join(extract_dir, "MausShot.app")
+            if not os.path.isdir(new_app):
+                for root_d, dirs, _files in os.walk(extract_dir):
+                    if "MausShot.app" in dirs:
+                        new_app = os.path.join(root_d, "MausShot.app")
+                        break
+            if not os.path.isdir(new_app):
+                return False, "Gói cập nhật macOS không chứa MausShot.app.", False
+
+            target_app = "/Applications/MausShot.app"
+            exe_abs = os.path.abspath(sys.executable)
+            if ".app/Contents/MacOS/" in exe_abs:
+                target_app = exe_abs.split(".app/Contents/MacOS/", 1)[0] + ".app"
+
+            sh_script = os.path.join(work_dir, "apply_update.sh")
+            cur_pid = os.getpid()
+            with open(sh_script, "w", encoding="utf-8") as sf:
+                sf.write(
+                    "#!/usr/bin/env bash\n"
+                    f"OLD_PID={cur_pid}\n"
+                    "for _ in $(seq 1 60); do\n"
+                    '  kill -0 "$OLD_PID" 2>/dev/null || break\n'
+                    "  sleep 0.25\n"
+                    "done\n"
+                    "pkill -x MausShot 2>/dev/null || true\n"
+                    "sleep 0.3\n"
+                    f'TARGET_APP="{target_app}"\n'
+                    f'NEW_APP="{new_app}"\n'
+                    'BACKUP_APP="${TARGET_APP}.old.$$"\n'
+                    'if [ -d "$TARGET_APP" ]; then mv "$TARGET_APP" "$BACKUP_APP" || exit 1; fi\n'
+                    'if ditto "$NEW_APP" "$TARGET_APP"; then\n'
+                    '  rm -rf "$BACKUP_APP"\n'
+                    '  xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true\n'
+                    f'  open "$TARGET_APP" --args --just-updated "{new_ver}"\n'
+                    "else\n"
+                    '  [ -d "$BACKUP_APP" ] && mv "$BACKUP_APP" "$TARGET_APP"\n'
+                    "fi\n"
+                    f'rm -rf "{work_dir}"\n'
+                )
+            os.chmod(sh_script, 0o755)
+            clear_pending_update_for_version(new_ver)
+            keep_work_dir = True
+            spawn_detached(["/bin/bash", sh_script])
+            report(f"Đã tải xong v{new_ver}, đang khởi động lại...", 100)
+            return True, f"Đã cập nhật lên v{new_ver} — MausShot đang tự khởi động lại.", True
+
+        return False, f"Chưa hỗ trợ tự cập nhật trên nền tảng {sys.platform}.", False
+    except Exception as e:
+        return False, f"Lỗi cập nhật: {e}", False
+    finally:
+        if not keep_work_dir:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def setup_linux_update_timer(mausshot_cmd: str = "") -> bool:
+    """Install a lightweight systemd --user timer on Linux to check for updates every 6 hours."""
+    if not sys.platform.startswith("linux") or not shutil.which("systemctl"):
+        return False
+    try:
+        real_home = os.path.expanduser("~")
+        if not mausshot_cmd:
+            mausshot_cmd = shutil.which("mausshot") or "/usr/bin/mausshot"
+        if not os.path.exists(mausshot_cmd):
+            return False
+
+        unit_dir = os.path.join(real_home, ".config", "systemd", "user")
+        os.makedirs(unit_dir, exist_ok=True)
+        svc_path = os.path.join(unit_dir, "mausshot-update-check.service")
+        tmr_path = os.path.join(unit_dir, "mausshot-update-check.timer")
+
+        with open(svc_path, "w", encoding="utf-8") as sf:
+            sf.write(
+                "[Unit]\n"
+                "Description=MausShot background release check\n"
+                "After=network-online.target\n\n"
+                "[Service]\n"
+                "Type=oneshot\n"
+                f"ExecStart={mausshot_cmd} --bg-check-update\n"
+            )
+        with open(tmr_path, "w", encoding="utf-8") as tf:
+            tf.write(
+                "[Unit]\n"
+                "Description=Check for MausShot updates every 6 hours\n\n"
+                "[Timer]\n"
+                "OnStartupSec=3min\n"
+                "OnUnitActiveSec=6h\n"
+                "Persistent=true\n\n"
+                "[Install]\n"
+                "WantedBy=timers.target\n"
+            )
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ["systemctl", "--user", "enable", "--now", "mausshot-update-check.timer"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
+
+
+class MausShotUpdateDialog(QWidget):
+    """Sleek MausBot-style 1-click floating update card."""
+
+    check_finished = pyqtSignal(dict)
+    progress_changed = pyqtSignal(str, int)
+    install_finished = pyqtSignal(bool, str, bool)
+
+    def __init__(
+        self,
+        initial_update: dict | None = None,
+        auto_install: bool = False,
+        standalone: bool = True,
+        on_restart_tray=None,
+    ):
+        super().__init__()
+        self.update_info = initial_update
+        self.auto_install = auto_install
+        self.standalone = standalone
+        self.on_restart_tray = on_restart_tray
+        self._busy = False
+        self._done_ok = False
+        self._drag_offset = QPoint()
+
+        self.setWindowTitle(f"Cập nhật {APP_NAME}")
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedWidth(410)
+
+        self.setStyleSheet(
+            "QWidget#updCard { background-color: #181820; border: 1.3px solid rgba(168,85,247,0.55); border-radius: 13px; }"
+            "QLabel { color: #f4f4fa; font-family: 'Sans Serif'; font-size: 12px; }"
+            "QLabel#updTitle { color: #ffffff; font-size: 14px; font-weight: bold; }"
+            "QLabel#updSub { color: rgba(244,244,250,0.72); font-size: 12px; }"
+            "QLabel#updNotes { background: rgba(255,255,255,0.05); color: rgba(244,244,250,0.82); "
+            "border-radius: 7px; padding: 7px 9px; font-size: 11px; }"
+            "QLabel#updOk { color: #4ade80; font-size: 12px; font-weight: bold; }"
+            "QLabel#updErr { color: #f87171; font-size: 12px; }"
+            "QProgressBar { background: rgba(255,255,255,0.08); border: none; border-radius: 5px; height: 10px; text-align: center; color: transparent; }"
+            "QProgressBar::chunk { background-color: #8b5cf6; border-radius: 5px; }"
+            "QPushButton { background: rgba(255,255,255,0.09); color: #f4f4fa; border: none; border-radius: 7px; "
+            "padding: 6px 13px; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.18); }"
+            "QPushButton:disabled { color: rgba(255,255,255,0.38); background: rgba(255,255,255,0.05); }"
+            "QPushButton#btnInstall { background: #7c3aed; color: #ffffff; }"
+            "QPushButton#btnInstall:hover { background: #9333ea; }"
+            "QPushButton#btnCloseX { background: transparent; color: rgba(244,244,250,0.62); padding: 3px 7px; font-size: 13px; }"
+            "QPushButton#btnCloseX:hover { background: rgba(255,255,255,0.12); color: #ffffff; }"
+        )
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.card = QWidget(self)
+        self.card.setObjectName("updCard")
+        self.card.setAttribute(Qt.WA_StyledBackground, True)
+        outer.addWidget(self.card)
+
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(15, 13, 15, 14)
+        lay.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        self.lbl_title = QLabel(f"⬆ Cập nhật {APP_NAME}")
+        self.lbl_title.setObjectName("updTitle")
+        top_row.addWidget(self.lbl_title, 1)
+
+        self.btn_x = QPushButton("✕")
+        self.btn_x.setObjectName("btnCloseX")
+        self.btn_x.setCursor(Qt.PointingHandCursor)
+        self.btn_x.clicked.connect(self._close_card)
+        top_row.addWidget(self.btn_x)
+        lay.addLayout(top_row)
+
+        self.lbl_sub = QLabel("Đang kiểm tra phiên bản mới nhất trên GitHub...")
+        self.lbl_sub.setObjectName("updSub")
+        self.lbl_sub.setWordWrap(True)
+        lay.addWidget(self.lbl_sub)
+
+        self.lbl_notes = QLabel("")
+        self.lbl_notes.setObjectName("updNotes")
+        self.lbl_notes.setWordWrap(True)
+        self.lbl_notes.hide()
+        lay.addWidget(self.lbl_notes)
+
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(8)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.hide()
+        lay.addWidget(self.progress)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.hide()
+        lay.addWidget(self.lbl_status)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        self.btn_later = QPushButton("Để sau")
+        self.btn_later.setCursor(Qt.PointingHandCursor)
+        self.btn_later.clicked.connect(self._close_card)
+        btn_row.addWidget(self.btn_later)
+
+        self.btn_primary = QPushButton("⬆ Cập nhật ngay")
+        self.btn_primary.setObjectName("btnInstall")
+        self.btn_primary.setCursor(Qt.PointingHandCursor)
+        self.btn_primary.clicked.connect(self._on_primary_clicked)
+        btn_row.addWidget(self.btn_primary)
+        lay.addLayout(btn_row)
+
+        self.check_finished.connect(self._on_check_done)
+        self.progress_changed.connect(self._on_progress)
+        self.install_finished.connect(self._on_install_done)
+
+        self._center_on_screen()
+
+        if self.update_info and self.update_info.get("asset_url"):
+            self._populate_update_info(self.update_info)
+            if self.auto_install:
+                QTimer.singleShot(80, self.start_install)
+        else:
+            self._start_online_check()
+
+    def _center_on_screen(self) -> None:
+        self.adjustSize()
+        scr = QGuiApplication.screenAt(QGuiApplication.primaryScreen().geometry().center()) if QGuiApplication.primaryScreen() else None
+        if scr is None:
+            scr = QGuiApplication.primaryScreen()
+        if scr is not None:
+            ag = scr.availableGeometry()
+            self.move(ag.x() + (ag.width() - self.width()) // 2, ag.y() + (ag.height() - max(180, self.height())) // 3)
+
+    def _sync_card_height(self) -> None:
+        self.card.layout().activate()
+        self.card.adjustSize()
+        if self.layout() is not None:
+            self.layout().activate()
+        self.adjustSize()
+
+    def _populate_update_info(self, info: dict) -> None:
+        new_ver = info.get("latest_version", "")
+        self.lbl_title.setText(f"⬆ Đã có {APP_NAME} v{new_ver}")
+        self.lbl_sub.setText(f"Phiên bản hiện tại: v{APP_VERSION}  →  Bản mới: v{new_ver}")
+        notes = (info.get("release_notes") or "").strip()
+        if notes:
+            lines = [ln.strip() for ln in notes.splitlines() if ln.strip()][:4]
+            preview = "\n".join(lines)
+            if len(preview) > 240:
+                preview = preview[:237] + "..."
+            self.lbl_notes.setText(preview)
+            self.lbl_notes.show()
+        self.btn_primary.setText(f"⬆ Cập nhật lên v{new_ver}")
+        self.btn_primary.setEnabled(True)
+        self.btn_primary.show()
+        self._sync_card_height()
+
+    def _start_online_check(self) -> None:
+        self._busy = True
+        self.btn_primary.setEnabled(False)
+        self.lbl_sub.setText("Đang kiểm tra bản mới trên GitHub Releases...")
+        self.progress.setRange(0, 0)
+        self.progress.show()
+
+        def worker() -> None:
+            res = check_for_update_online(notify_if_new=False)
+            self.check_finished.emit(res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_check_done(self, res: dict) -> None:
+        self._busy = False
+        self.progress.setRange(0, 100)
+        self.progress.hide()
+        if not res.get("ok"):
+            self.lbl_title.setText(f"Không kiểm tra được cập nhật")
+            self.lbl_sub.setText(str(res.get("error") or "Lỗi kết nối mạng."))
+            self.btn_primary.setText("Thử lại")
+            self.btn_primary.setEnabled(True)
+            self._sync_card_height()
+            return
+
+        if res.get("has_update"):
+            self.update_info = res
+            self._populate_update_info(res)
+            if self.auto_install:
+                QTimer.singleShot(60, self.start_install)
+        else:
+            self.lbl_title.setText(f"✓ {APP_NAME} đang ở bản mới nhất")
+            if res.get("pending_asset"):
+                self.lbl_sub.setText(
+                    f"Bản v{res.get('latest_version')} vừa phát hành, gói cho hệ điều hành này đang được GitHub đóng gói. Thử lại sau ít phút."
+                )
+            else:
+                self.lbl_sub.setText(f"Bạn đang dùng phiên bản mới nhất (v{APP_VERSION}).")
+            self.btn_primary.hide()
+            self.btn_later.setText("Đóng")
+            self._sync_card_height()
+
+    def _on_primary_clicked(self) -> None:
+        if self._busy:
+            return
+        if self._done_ok:
+            spawn_detached(self_command("--capture"))
+            self._close_card()
+            return
+        if not self.update_info or not self.update_info.get("asset_url"):
+            self._start_online_check()
+            return
+        self.start_install()
+
+    def start_install(self) -> None:
+        if self._busy or not self.update_info:
+            return
+        self._busy = True
+        self.btn_primary.setEnabled(False)
+        self.btn_later.setEnabled(False)
+        self.btn_x.setEnabled(False)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(5)
+        self.progress.show()
+        self.lbl_status.setObjectName("updSub")
+        self.lbl_status.setStyleSheet("color: #d8b4fe; font-size: 11px;")
+        self.lbl_status.setText("Đang bắt đầu tải gói cập nhật...")
+        self.lbl_status.show()
+        self._sync_card_height()
+
+        info_copy = dict(self.update_info)
+
+        def worker() -> None:
+            ok, msg, need_exit = perform_update_install(
+                info_copy,
+                status_cb=lambda text, pct: self.progress_changed.emit(text, pct),
+            )
+            self.install_finished.emit(ok, msg, need_exit)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_progress(self, text: str, pct: int) -> None:
+        self.progress.setValue(max(0, min(100, pct)))
+        self.lbl_status.setText(text)
+
+    def _on_install_done(self, ok: bool, msg: str, need_exit: bool) -> None:
+        self._busy = False
+        self.btn_later.setEnabled(True)
+        self.btn_x.setEnabled(True)
+        new_ver = str((self.update_info or {}).get("latest_version", "")).lstrip("vV")
+
+        if ok:
+            self._done_ok = True
+            self.lbl_title.setText(f"✓ Đã lên {APP_NAME} v{new_ver}")
+            self.progress.setValue(100)
+            self.lbl_status.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: bold;")
+            self.lbl_status.setText(f"✓ {msg}")
+            self.lbl_status.show()
+            if need_exit:
+                QTimer.singleShot(450, QApplication.quit)
+                return
+            # On Linux: if a background tray daemon is running, restart it into the new version seamlessly.
+            if self.on_restart_tray is not None:
+                QTimer.singleShot(350, lambda: self.on_restart_tray(new_ver))
+                return
+            if send_ipc_command("quit"):
+                QTimer.singleShot(300, lambda: spawn_detached(self_command("--tray", "--just-updated", new_ver)))
+            self.lbl_sub.setText(f"Lần bấm PrtSc kế tiếp sẽ chạy ngay {APP_NAME} v{new_ver}.")
+            self.btn_primary.setText("Chụp thử ngay")
+            self.btn_primary.setEnabled(True)
+            self.btn_primary.show()
+            self.btn_later.setText("Đóng")
+            self._sync_card_height()
+        else:
+            self.lbl_status.setStyleSheet("color: #f87171; font-size: 12px;")
+            self.lbl_status.setText(f"✕ {msg}")
+            self.lbl_status.show()
+            self.btn_primary.setText("Thử lại")
+            self.btn_primary.setEnabled(True)
+            self.btn_primary.show()
+            self.btn_later.setText("Đóng")
+            self._sync_card_height()
+
+    def _close_card(self) -> None:
+        if self._busy:
+            return
+        self.hide()
+        if self.standalone:
+            QApplication.quit()
+        else:
+            self.deleteLater()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape and not self._busy:
+            self._close_card()
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and not self._busy and self.btn_primary.isVisible():
+            self._on_primary_clicked()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.LeftButton and not self._drag_offset.isNull():
+            self.move(event.globalPos() - self._drag_offset)
+
+
+def run_update_gui(auto_install: bool = False) -> None:
+    app = QApplication(sys.argv)
+    app.setWindowIcon(build_app_icon())
+    cached = get_cached_pending_update(ignore_dismissed=True)
+    dlg = MausShotUpdateDialog(initial_update=cached, auto_install=auto_install, standalone=True)
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+    app.exec_()
+
+
+def run_update_cli(check_only: bool = False) -> int:
+    print(f"==> Đang kiểm tra cập nhật cho {APP_NAME} v{APP_VERSION}...")
+    res = check_for_update_online(notify_if_new=False)
+    if not res.get("ok"):
+        print(f"Lỗi kiểm tra cập nhật: {res.get('error')}", file=sys.stderr)
+        return 1
+    if not res.get("has_update"):
+        if res.get("pending_asset"):
+            print(f"Bản v{res.get('latest_version')} vừa lên nhưng gói cho hệ điều hành này đang được build.")
+        else:
+            print(f"✓ {APP_NAME} v{APP_VERSION} đang là bản mới nhất.")
+        return 0
+
+    new_ver = res["latest_version"]
+    print(f"⬆ Phát hiện bản mới: v{new_ver} ({res.get('asset_name')})")
+    if check_only:
+        print(f"Chạy 'mausshot --update' để cập nhật ngay (hoặc xem: {res.get('html_url')}).")
+        return 0
+
+    def cli_status(msg: str, pct: int) -> None:
+        print(f"  [{pct:3d}%] {msg}")
+
+    ok, msg, _need_exit = perform_update_install(res, status_cb=cli_status)
+    if ok:
+        print(f"✓ {msg}")
+        return 0
+    print(f"✕ {msg}", file=sys.stderr)
+    return 1
 
 
 class _HotKeyBridge(QObject):
@@ -4590,20 +5719,26 @@ class PynputHotKeyManager:
 
 
 class MausShotTrayApp(QObject):
-    def __init__(self, app: QApplication):
+    update_checked = pyqtSignal(dict)
+
+    def __init__(self, app: QApplication, just_updated_ver: str = ""):
         super().__init__()
         self.app = app
         self.overlay: MausShotOverlay | None = None
+        self.update_dialog: MausShotUpdateDialog | None = None
+        self.pending_update: dict | None = get_cached_pending_update(ignore_dismissed=True)
         self.capturing = False
         self.win_filter: WinHotKeyFilter | None = None
         self.pynput_mgr: PynputHotKeyManager | None = None
 
         self.tray = QSystemTrayIcon(build_app_icon(), app)
-        self.tray.setToolTip(f"{APP_NAME} — Bấm để chụp màn hình")
+        self.tray.setToolTip(f"{APP_NAME} v{APP_VERSION} — Bấm để chụp màn hình")
         self.tray.activated.connect(self._on_tray_activated)
+        self.update_checked.connect(self._on_bg_update_checked)
 
         self._setup_hotkeys()
         self._build_menu()
+        self._refresh_update_menu_state()
         self.tray.show()
 
         self.ipc_server = QLocalServer(self)
@@ -4611,13 +5746,27 @@ class MausShotTrayApp(QObject):
         if self.ipc_server.listen(IPC_SERVER_NAME):
             self.ipc_server.newConnection.connect(self._on_ipc_connection)
 
-        hotkey_text = " / ".join(self.active_labels) if self.active_labels else "Bấm icon ở khay hệ thống"
-        self.tray.showMessage(
-            APP_NAME,
-            f"Đang chạy nền. Phím tắt: {hotkey_text}",
-            QSystemTrayIcon.Information,
-            3500,
-        )
+        self.update_timer = QTimer(self)
+        self.update_timer.timeout.connect(self._trigger_bg_update_check)
+        self.update_timer.start(UPDATE_CHECK_INTERVAL_SEC * 1000)
+        QTimer.singleShot(2500, self._trigger_bg_update_check)
+
+        if just_updated_ver:
+            clear_pending_update_for_version(just_updated_ver)
+            self.tray.showMessage(
+                APP_NAME,
+                f"Đã cập nhật thành công lên MausShot v{just_updated_ver}!",
+                QSystemTrayIcon.Information,
+                4000,
+            )
+        else:
+            hotkey_text = " / ".join(self.active_labels) if self.active_labels else "Bấm icon ở khay hệ thống"
+            self.tray.showMessage(
+                APP_NAME,
+                f"Đang chạy nền (v{APP_VERSION}). Phím tắt: {hotkey_text}",
+                QSystemTrayIcon.Information,
+                3500,
+            )
 
     def _setup_hotkeys(self) -> None:
         self.active_labels: list[str] = []
@@ -4631,6 +5780,14 @@ class MausShotTrayApp(QObject):
 
     def _build_menu(self) -> None:
         menu = QMenu()
+        self.act_update_now = QAction("⬆ Cập nhật ngay...", menu)
+        self.act_update_now.setVisible(False)
+        self.act_update_now.triggered.connect(lambda: self._open_update_dialog(auto_install=True))
+        menu.addAction(self.act_update_now)
+
+        self.sep_update_top = menu.addSeparator()
+        self.sep_update_top.setVisible(False)
+
         act_capture = QAction("Chụp màn hình ngay", menu)
         act_capture.triggered.connect(lambda: QTimer.singleShot(180, lambda: self.start_capture(False)))
         menu.addAction(act_capture)
@@ -4645,6 +5802,10 @@ class MausShotTrayApp(QObject):
         menu.addAction(act_hk)
 
         menu.addSeparator()
+
+        act_chk_upd = QAction(f"Kiểm tra cập nhật... (v{APP_VERSION})", menu)
+        act_chk_upd.triggered.connect(lambda: self._open_update_dialog(auto_install=False))
+        menu.addAction(act_chk_upd)
 
         self.act_autostart = QAction("Tự khởi động cùng máy", menu)
         self.act_autostart.setCheckable(True)
@@ -4663,6 +5824,70 @@ class MausShotTrayApp(QObject):
         menu.addAction(act_quit)
 
         self.tray.setContextMenu(menu)
+
+    def _refresh_update_menu_state(self) -> None:
+        if self.pending_update and is_newer_version(str(self.pending_update.get("latest_version", "")), APP_VERSION):
+            ver = self.pending_update["latest_version"]
+            self.act_update_now.setText(f"⬆ Cập nhật lên v{ver} ngay...")
+            self.act_update_now.setVisible(True)
+            self.sep_update_top.setVisible(True)
+            self.tray.setToolTip(f"{APP_NAME} v{APP_VERSION} — Đã có bản mới v{ver}!")
+        else:
+            self.act_update_now.setVisible(False)
+            self.sep_update_top.setVisible(False)
+            self.tray.setToolTip(f"{APP_NAME} v{APP_VERSION} — Bấm để chụp màn hình")
+
+    def _trigger_bg_update_check(self) -> None:
+        if os.environ.get("MAUSSHOT_DISABLE_AUTO_CHECK", "") == "1":
+            return
+
+        def worker() -> None:
+            res = check_for_update_online(notify_if_new=False)
+            self.update_checked.emit(res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_bg_update_checked(self, res: dict) -> None:
+        if not res.get("ok"):
+            return
+        if res.get("has_update"):
+            ver = str(res.get("latest_version", ""))
+            state = _read_update_state()
+            already_notified = str(state.get("notified_version", "")) == ver
+            self.pending_update = res
+            self._refresh_update_menu_state()
+            if not already_notified:
+                state["notified_version"] = ver
+                _write_update_state(state)
+                self.tray.showMessage(
+                    APP_NAME,
+                    f"Đã có bản mới v{ver} — Mở menu khay hệ thống để cập nhật 1 bấm!",
+                    QSystemTrayIcon.Information,
+                    5000,
+                )
+        else:
+            self.pending_update = None
+            self._refresh_update_menu_state()
+
+    def _open_update_dialog(self, auto_install: bool = False) -> None:
+        if self.update_dialog is not None and self.update_dialog.isVisible():
+            self.update_dialog.raise_()
+            self.update_dialog.activateWindow()
+            return
+        init_info = self.pending_update if (auto_install and self.pending_update) else None
+        self.update_dialog = MausShotUpdateDialog(
+            initial_update=init_info,
+            auto_install=auto_install,
+            standalone=False,
+            on_restart_tray=self._restart_tray_after_linux_update,
+        )
+        self.update_dialog.show()
+        self.update_dialog.raise_()
+        self.update_dialog.activateWindow()
+
+    def _restart_tray_after_linux_update(self, new_ver: str) -> None:
+        spawn_detached(self_command("--tray", "--just-updated", new_ver))
+        self.quit_tray()
 
     def _toggle_autostart(self, checked: bool) -> None:
         ok, msg = set_autostart(checked)
@@ -4684,7 +5909,9 @@ class MausShotTrayApp(QObject):
                 continue
             if sock.waitForReadyRead(100):
                 data = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
-                if "record" in data:
+                if "quit" in data:
+                    QTimer.singleShot(20, self.quit_tray)
+                elif "record" in data:
                     QTimer.singleShot(20, lambda: self.trigger_capture(True))
                 elif "capture" in data:
                     QTimer.singleShot(20, lambda: self.trigger_capture(False))
@@ -4777,7 +6004,7 @@ def run_capture_once(record_mode: bool = False) -> None:
     lock_file.unlock()
 
 
-def run_tray_mode() -> None:
+def run_tray_mode(just_updated_ver: str = "") -> None:
     lock_file = acquire_single_instance_lock(TRAY_LOCK_PATH)
     if lock_file is None:
         send_ipc_capture()
@@ -4792,7 +6019,7 @@ def run_tray_mode() -> None:
         run_capture_once()
         return
 
-    tray_app = MausShotTrayApp(app)
+    tray_app = MausShotTrayApp(app, just_updated_ver=just_updated_ver)
 
     def handle_signal(_signum, _frame) -> None:
         tray_app.quit_tray()
@@ -4846,11 +6073,28 @@ def main() -> None:
     parser.add_argument("--capture", action="store_true", help="Capture screen immediately")
     parser.add_argument("--setup-hotkey", action="store_true", help="Bind PrtSc key on GNOME desktop (Linux)")
     parser.add_argument("--autostart", choices=("on", "off"), help="Enable or disable login autostart")
+    parser.add_argument("--check-update", action="store_true", help="Check GitHub Releases for a newer MausShot version")
+    parser.add_argument("--update", action="store_true", help="Download, verify SHA-256, and install the latest MausShot release")
+    parser.add_argument("--update-gui", action="store_true", help="Open the floating 1-click MausShot update card")
+    parser.add_argument("--auto-install", action="store_true", help="Start downloading immediately when opening --update-gui")
+    parser.add_argument("--bg-check-update", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--just-updated", metavar="VER", default="", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="store_true", help="Print MausShot version")
     args = parser.parse_args()
 
     if args.version:
         print(f"{APP_NAME} {APP_VERSION}")
+        return
+
+    if args.bg_check_update:
+        check_for_update_online(notify_if_new=True)
+        return
+    if args.check_update:
+        sys.exit(run_update_cli(check_only=True))
+    if args.update:
+        sys.exit(run_update_cli(check_only=False))
+    if args.update_gui:
+        run_update_gui(auto_install=args.auto_install)
         return
 
     if args.serve_clipboard:
@@ -4902,7 +6146,7 @@ def main() -> None:
         return
 
     if args.tray:
-        run_tray_mode()
+        run_tray_mode(just_updated_ver=args.just_updated)
         return
 
     # Default behavior:
@@ -4913,7 +6157,7 @@ def main() -> None:
         return
 
     if sys.platform in ("win32", "darwin"):
-        run_tray_mode()
+        run_tray_mode(just_updated_ver=args.just_updated)
     else:
         run_capture_once()
 

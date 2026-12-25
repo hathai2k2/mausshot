@@ -20,11 +20,22 @@ mkdir -p \
 
 install -m 0755 "$ROOT_DIR/mausshot.py" "$DEB_STAGE/opt/mausshot/mausshot.py"
 install -m 0644 "$ROOT_DIR/mausshot.svg" "$DEB_STAGE/opt/mausshot/mausshot.svg"
+printf '%s\n' "${VERSION}" > "$DEB_STAGE/opt/mausshot/VERSION"
+chmod 0644 "$DEB_STAGE/opt/mausshot/VERSION"
 install -m 0644 "$ROOT_DIR/mausshot.svg" "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps/mausshot.svg"
 
 cat > "$DEB_STAGE/usr/bin/mausshot" <<'EOF'
 #!/usr/bin/env bash
-exec python3 /opt/mausshot/mausshot.py "$@"
+RUNTIME_DIR="${MAUSSHOT_RUNTIME_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mausshot-runtime}"
+BASE_PY="/opt/mausshot/mausshot.py"
+if [ -f "$RUNTIME_DIR/mausshot.py" ] && [ -f "$RUNTIME_DIR/VERSION" ]; then
+  R_VER="$(tr -d '[:space:]' < "$RUNTIME_DIR/VERSION" 2>/dev/null || true)"
+  B_VER="$(tr -d '[:space:]' < "/opt/mausshot/VERSION" 2>/dev/null || echo "0.0.0")"
+  if [ -n "$R_VER" ] && [ "$R_VER" != "$B_VER" ] && [ "$(printf '%s\n%s\n' "$B_VER" "$R_VER" | sort -V | tail -n1)" = "$R_VER" ]; then
+    exec python3 "$RUNTIME_DIR/mausshot.py" "$@"
+  fi
+fi
+exec python3 "$BASE_PY" "$@"
 EOF
 chmod 0755 "$DEB_STAGE/usr/bin/mausshot"
 
@@ -83,6 +94,8 @@ TAR_STAGE="$DIST_DIR/mausshot-v${VERSION}-linux"
 mkdir -p "$TAR_STAGE"
 install -m 0755 "$ROOT_DIR/mausshot.py" "$TAR_STAGE/mausshot.py"
 install -m 0644 "$ROOT_DIR/mausshot.svg" "$TAR_STAGE/mausshot.svg"
+printf '%s\n' "${VERSION}" > "$TAR_STAGE/VERSION"
+chmod 0644 "$TAR_STAGE/VERSION"
 install -m 0755 "$ROOT_DIR/install.sh" "$TAR_STAGE/install.sh"
 install -m 0644 "$ROOT_DIR/requirements.txt" "$TAR_STAGE/requirements.txt"
 install -m 0644 "$ROOT_DIR/README.md" "$TAR_STAGE/README.md"

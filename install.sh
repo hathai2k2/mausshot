@@ -27,9 +27,21 @@ else
 fi
 
 mkdir -p "$BIN_DIR" "$APPS_DIR"
+
 cat > "$BIN_DIR/mausshot" <<EOF
 #!/usr/bin/env bash
-exec "$PYTHON_BIN" "$APP_DIR/mausshot.py" "\$@"
+RUNTIME_DIR="\${MAUSSHOT_RUNTIME_DIR:-\${XDG_DATA_HOME:-\$HOME/.local/share}/mausshot-runtime}"
+BASE_DIR="$APP_DIR"
+BASE_PY="\$BASE_DIR/mausshot.py"
+if [ -f "\$RUNTIME_DIR/mausshot.py" ] && [ -f "\$RUNTIME_DIR/VERSION" ]; then
+  R_VER="\$(tr -d '[:space:]' < "\$RUNTIME_DIR/VERSION" 2>/dev/null || true)"
+  B_VER="\$(sed -n 's/^APP_VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "\$BASE_PY" | head -n1)"
+  [ -z "\$B_VER" ] && B_VER="0.0.0"
+  if [ -n "\$R_VER" ] && [ "\$R_VER" != "\$B_VER" ] && [ "\$(printf '%s\n%s\n' "\$B_VER" "\$R_VER" | sort -V | tail -n1)" = "\$R_VER" ]; then
+    exec "$PYTHON_BIN" "\$RUNTIME_DIR/mausshot.py" "\$@"
+  fi
+fi
+exec "$PYTHON_BIN" "\$BASE_PY" "\$@"
 EOF
 chmod +x "$BIN_DIR/mausshot" "$APP_DIR/mausshot.py"
 
