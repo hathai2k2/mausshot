@@ -64,7 +64,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           python packaging/make-icon.py mausshot.svg --ico mausshot.ico
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pyinstaller --noconfirm --clean --windowed --onefile --name MausShot --icon mausshot.ico --hidden-import PyQt5.QtNetwork --hidden-import PyQt5.QtSvg --exclude-module gi --add-data "mausshot.svg;." mausshot.py
+          pyinstaller --noconfirm --clean --windowed --onefile --name MausShot --icon mausshot.ico --hidden-import PyQt5.QtNetwork --hidden-import PyQt5.QtSvg --hidden-import maus_mirror --hidden-import maus_companion --exclude-module gi --add-data "mausshot.svg;." --add-data "maus_mirror.py;." --add-data "maus_companion.py;." --add-data "mausmirror-companion.apk;." --add-data "mausmirror-lite.apk;." mausshot.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path stage | Out-Null
           Copy-Item dist/MausShot.exe stage/MausShot.exe
@@ -96,7 +96,7 @@ jobs:
             python packaging/make-icon.py mausshot.svg --png "MausShot.iconset/icon_${sz}x${sz}@2x.png" --size "$sz2"
           done
           iconutil -c icns MausShot.iconset -o MausShot.icns
-          pyinstaller --noconfirm --clean --windowed --onedir --name MausShot --icon MausShot.icns --osx-bundle-identifier com.hathai2k2.mausshot --hidden-import PyQt5.QtNetwork --hidden-import PyQt5.QtSvg --exclude-module gi --collect-submodules pynput --add-data "mausshot.svg:." mausshot.py
+          pyinstaller --noconfirm --clean --windowed --onedir --name MausShot --icon MausShot.icns --osx-bundle-identifier com.hathai2k2.mausshot --hidden-import PyQt5.QtNetwork --hidden-import PyQt5.QtSvg --hidden-import maus_mirror --hidden-import maus_companion --exclude-module gi --collect-submodules pynput --add-data "mausshot.svg:." --add-data "maus_mirror.py:." --add-data "maus_companion.py:." --add-data "mausmirror-companion.apk:." --add-data "mausmirror-lite.apk:." mausshot.py
           mkdir -p stage
           ditto dist/MausShot.app stage/MausShot.app
           cp README.md LICENSE stage/

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MausMirror</string>
+    <string name="acc_description">Cho phép MausMirror trên PC điều khiển chạm, vuốt, cuộn và gõ phím lên màn hình điện thoại qua mạng LAN nội bộ.</string>
+</resources>

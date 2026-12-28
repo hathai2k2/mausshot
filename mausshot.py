@@ -592,7 +592,7 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 GITHUB_REPO = os.environ.get("MAUSSHOT_UPDATE_REPO", "hathai2k2/mausshot")
 UPDATE_API_URL = os.environ.get(
     "MAUSSHOT_UPDATE_API_URL",
@@ -1202,6 +1202,8 @@ class MausShotOverlay(QWidget):
         self.update_btn_rect: QRectF | None = None
         self.update_close_rect: QRectF | None = None
         self.update_hover: str | None = None
+        self.mirror_pill_rect: QRectF | None = None
+        self.mirror_pill_hover: bool = False
         maybe_spawn_bg_update_check()
 
         self.setWindowFlags(
@@ -1571,9 +1573,9 @@ class MausShotOverlay(QWidget):
             painter.fillRect(self.rect(), QColor(0, 0, 0, 115))
             mon = self.monitor_for_point(self.mouse_pos)
             hint = (
-                "Kéo chọn vùng để quay video  ·  Ctrl+A chọn màn hình  ·  Esc hủy"
+                "Kéo chọn vùng để quay video  ·  Ctrl+A chọn màn  ·  Ctrl+M phản chiếu Android  ·  Esc hủy"
                 if self.record_mode
-                else "Kéo để chọn vùng  ·  Ctrl+A chọn màn hình  ·  Ctrl+R quay video  ·  Esc hủy"
+                else "Kéo để chọn vùng  ·  Ctrl+A chọn màn  ·  Ctrl+R quay video  ·  Ctrl+M phản chiếu Android  ·  Esc hủy"
             )
             font = QFont("Sans Serif", 10)
             painter.setFont(font)
@@ -1589,7 +1591,37 @@ class MausShotOverlay(QWidget):
             painter.setPen(QColor(245, 245, 250))
             painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, hint)
 
+        self._draw_mirror_quick_pill(painter)
         self._draw_update_banner(painter)
+
+    def _draw_mirror_quick_pill(self, painter: QPainter) -> None:
+        self.mirror_pill_rect = None
+        if self.has_selection or self.drag_mode is not None:
+            return
+        mon = self.monitor_for_point(self.mouse_pos)
+        p_font = QFont("Sans Serif", 9, QFont.Bold)
+        fm = QFontMetrics(p_font)
+        label = "📱 Phản chiếu Android (Ctrl+M)"
+        pw = fm.horizontalAdvance(label) + 24
+        ph = fm.height() + 14
+        px = float(mon.x() + mon.width() - pw - 16)
+        py = float(mon.y() + 14)
+        rect = QRectF(px, py, pw, ph)
+        self.mirror_pill_rect = rect
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(QPen(QColor(168, 85, 247, 210) if self.mirror_pill_hover else QColor(82, 82, 107, 195), 1.2))
+        painter.setBrush(QColor(147, 51, 234, 235) if self.mirror_pill_hover else QColor(22, 22, 30, 236))
+        painter.drawRoundedRect(rect, 9, 9)
+        painter.setFont(p_font)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(rect, Qt.AlignCenter, label)
+        painter.restore()
+
+    def action_open_mirror(self) -> None:
+        spawn_detached(self_command("--mirror"))
+        self.close_app()
 
     def _draw_update_banner(self, painter: QPainter) -> None:
         self.update_btn_rect = None
@@ -1703,6 +1735,10 @@ class MausShotOverlay(QWidget):
         if event.button() == Qt.LeftButton and self.has_selection and self.sel:
             pt = QPointF(event.pos())
 
+        if not self.has_selection and self.drag_mode is None and self.mirror_pill_rect is not None and self.mirror_pill_rect.contains(pt):
+            self.action_open_mirror()
+            return
+
         if self.pending_update and self.drag_mode is None:
             if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
                 self.action_open_updater()
@@ -1731,6 +1767,10 @@ class MausShotOverlay(QWidget):
             return
 
         pt = QPointF(event.pos())
+
+        if not self.has_selection and self.drag_mode is None and self.mirror_pill_rect is not None and self.mirror_pill_rect.contains(pt):
+            self.action_open_mirror()
+            return
 
         if self.pending_update and self.drag_mode is None:
             if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
@@ -1816,6 +1856,10 @@ class MausShotOverlay(QWidget):
     def mouseMoveEvent(self, event) -> None:
         pt = QPointF(event.pos())
 
+        if not self.has_selection and self.drag_mode is None and self.mirror_pill_rect is not None and self.mirror_pill_rect.contains(pt):
+            self.action_open_mirror()
+            return
+
         if self.pending_update and self.drag_mode is None:
             if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
                 self.action_open_updater()
@@ -1880,6 +1924,10 @@ class MausShotOverlay(QWidget):
 
         old_hover = self.hover_btn
         old_upd_hover = self.update_hover
+        old_mir_hover = self.mirror_pill_hover
+        self.mirror_pill_hover = bool(
+            not self.has_selection and self.drag_mode is None and self.mirror_pill_rect is not None and self.mirror_pill_rect.contains(pt)
+        )
         self.update_hover = None
         if self.pending_update and self.drag_mode is None:
             if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
@@ -1889,7 +1937,8 @@ class MausShotOverlay(QWidget):
         self.hover_btn = self.hit_button(pt) if (self.has_selection and self.update_hover is None) else None
         self.update_cursor()
         if (
-            old_upd_hover != self.update_hover
+            old_mir_hover != self.mirror_pill_hover
+            or old_upd_hover != self.update_hover
             or (old_hover is None) != (self.hover_btn is None)
             or (old_hover and self.hover_btn and old_hover["id"] != self.hover_btn["id"])
             or not self.has_selection
@@ -2009,6 +2058,10 @@ class MausShotOverlay(QWidget):
             else:
                 self.record_mode = not self.record_mode
                 self.update()
+            return
+
+        if ctrl and key == Qt.Key_M:
+            self.action_open_mirror()
             return
 
         if key in (Qt.Key_Return, Qt.Key_Enter) and self.has_selection and self.text_editor is None:
@@ -5054,9 +5107,13 @@ def perform_update_install(update_info: dict, status_cb=None) -> tuple[bool, str
 
             found_py = ""
             found_svg = ""
+            extra_pys: list[tuple[str, str]] = []
             for root_d, _dirs, files in os.walk(extract_dir):
                 if "mausshot.py" in files and not found_py:
                     found_py = os.path.join(root_d, "mausshot.py")
+                    for fn in files:
+                        if (fn.endswith(".py") or fn.endswith(".apk")) and fn != "mausshot.py":
+                            extra_pys.append((fn, os.path.join(root_d, fn)))
                 if "mausshot.svg" in files and not found_svg:
                     found_svg = os.path.join(root_d, "mausshot.svg")
 
@@ -5078,6 +5135,8 @@ def perform_update_install(update_info: dict, status_cb=None) -> tuple[bool, str
                 os.replace(tmp_dst, dst)
 
             atomic_copy(found_py, os.path.join(runtime_dir, "mausshot.py"), 0o755)
+            for fn, src_fp in extra_pys:
+                atomic_copy(src_fp, os.path.join(runtime_dir, fn), 0o644)
             if found_svg:
                 atomic_copy(found_svg, os.path.join(runtime_dir, "mausshot.svg"), 0o644)
             ver_tmp = os.path.join(runtime_dir, f"VERSION.tmp.{os.getpid()}")
@@ -5096,6 +5155,8 @@ def perform_update_install(update_info: dict, status_cb=None) -> tuple[bool, str
             ):
                 try:
                     atomic_copy(found_py, os.path.join(cur_dir, "mausshot.py"), 0o755)
+                    for fn, src_fp in extra_pys:
+                        atomic_copy(src_fp, os.path.join(cur_dir, fn), 0o644)
                     if found_svg:
                         atomic_copy(found_svg, os.path.join(cur_dir, "mausshot.svg"), 0o644)
                     cver_tmp = os.path.join(cur_dir, f"VERSION.tmp.{os.getpid()}")
@@ -5726,6 +5787,7 @@ class MausShotTrayApp(QObject):
         self.app = app
         self.overlay: MausShotOverlay | None = None
         self.update_dialog: MausShotUpdateDialog | None = None
+        self.mirror_hub = None
         self.pending_update: dict | None = get_cached_pending_update(ignore_dismissed=True)
         self.capturing = False
         self.win_filter: WinHotKeyFilter | None = None
@@ -5795,6 +5857,10 @@ class MausShotTrayApp(QObject):
         act_record = QAction("Quay video màn hình", menu)
         act_record.triggered.connect(lambda: QTimer.singleShot(180, lambda: self.start_capture(True)))
         menu.addAction(act_record)
+
+        act_mirror = QAction("📱 Phản chiếu Android (QR)", menu)
+        act_mirror.triggered.connect(self._open_mirror_hub)
+        menu.addAction(act_mirror)
 
         hotkey_str = " / ".join(self.active_labels) if self.active_labels else "Chưa bật phím tắt"
         act_hk = QAction(f"Phím tắt: {hotkey_str}", menu)
@@ -5885,6 +5951,21 @@ class MausShotTrayApp(QObject):
         self.update_dialog.raise_()
         self.update_dialog.activateWindow()
 
+    def _open_mirror_hub(self) -> None:
+        mm = load_maus_mirror_module()
+        if mm is None:
+            notify(APP_NAME, "Không tìm thấy phân hệ maus_mirror.py.")
+            return
+        if self.mirror_hub is not None:
+            self.mirror_hub.show()
+            self.mirror_hub.raise_()
+            self.mirror_hub.activateWindow()
+            return
+        self.mirror_hub = mm.MausMirrorHubDialog(sys.modules[__name__], standalone=False)
+        self.mirror_hub.show()
+        self.mirror_hub.raise_()
+        self.mirror_hub.activateWindow()
+
     def _restart_tray_after_linux_update(self, new_ver: str) -> None:
         spawn_detached(self_command("--tray", "--just-updated", new_ver))
         self.quit_tray()
@@ -5911,6 +5992,8 @@ class MausShotTrayApp(QObject):
                 data = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
                 if "quit" in data:
                     QTimer.singleShot(20, self.quit_tray)
+                elif "mirror" in data:
+                    QTimer.singleShot(20, self._open_mirror_hub)
                 elif "record" in data:
                     QTimer.singleShot(20, lambda: self.trigger_capture(True))
                 elif "capture" in data:
@@ -5959,8 +6042,61 @@ class MausShotTrayApp(QObject):
         if self.overlay is not None:
             self.overlay.hide()
             self.overlay = None
+        if self.mirror_hub is not None:
+            for d in list(getattr(self.mirror_hub, "active_docks", {}).values()):
+                d.close_session()
+            for c in list(getattr(self.mirror_hub, "active_companions", {}).values()):
+                c.close()
+            self.mirror_hub.cleanup()
+            self.mirror_hub.hide()
         self.cleanup()
         self.app.quit()
+
+
+def load_maus_mirror_module():
+    """Lazy-import maus_mirror so PrtSc capture keeps 0ms startup overhead.
+
+    If a Linux v1.4.0 user upgraded via 1-click update (which only copied mausshot.py
+    to ~/.local/share/mausshot-runtime/), auto-fetch maus_mirror.py once from the matching
+    GitHub release tarball into runtime_dir.
+    """
+    search_dirs = [os.path.dirname(os.path.abspath(__file__))]
+    if sys.platform.startswith("linux"):
+        search_dirs.extend([_linux_runtime_dir(), "/opt/mausshot"])
+    for d in search_dirs:
+        if d and os.path.isdir(d) and d not in sys.path:
+            sys.path.insert(0, d)
+    try:
+        import maus_mirror
+        return maus_mirror
+    except ImportError:
+        pass
+
+    if sys.platform.startswith("linux"):
+        rt_dir = _linux_runtime_dir()
+        tar_url = f"https://github.com/{GITHUB_REPO}/releases/download/v{APP_VERSION}/mausshot-v{APP_VERSION}-linux.tar.gz"
+        tmp_d = tempfile.mkdtemp(prefix="mausmirror_fetch_")
+        try:
+            tar_p = os.path.join(tmp_d, "pkg.tar.gz")
+            _http_download_file(tar_url, tar_p, timeout=45)
+            ext_d = os.path.join(tmp_d, "ext")
+            os.makedirs(ext_d, exist_ok=True)
+            _safe_extract_tar_gz(tar_p, ext_d)
+            for root_d, _dirs, files in os.walk(ext_d):
+                if "maus_mirror.py" in files:
+                    os.makedirs(rt_dir, exist_ok=True)
+                    for fn in ("maus_mirror.py", "maus_companion.py", "mausmirror-companion.apk", "mausmirror-lite.apk"):
+                        if fn in files:
+                            shutil.copy2(os.path.join(root_d, fn), os.path.join(rt_dir, fn))
+                    if rt_dir not in sys.path:
+                        sys.path.insert(0, rt_dir)
+                    import maus_mirror
+                    return maus_mirror
+        except Exception:
+            pass
+        finally:
+            shutil.rmtree(tmp_d, ignore_errors=True)
+    return None
 
 
 def run_capture_once(record_mode: bool = False) -> None:
@@ -6055,6 +6191,8 @@ def main() -> None:
     parser.add_argument("--upload", metavar="PNG", help="Upload screenshot and copy link")
     parser.add_argument("--upload-file", metavar="FILE", help="Upload video/image file without deleting it")
     parser.add_argument("--record", action="store_true", help="Open selection overlay in video recording mode")
+    parser.add_argument("--mirror", action="store_true", help="Open Android QR Wireless Mirroring & Scrcpy Dock Hub")
+    parser.add_argument("--mirror-device", metavar="SERIAL", default="", help="Immediately mirror a specific Android device serial")
     parser.add_argument(
         "--record-region",
         nargs=4,
@@ -6136,6 +6274,16 @@ def main() -> None:
         if send_ipc_command("record"):
             return
         run_capture_once(record_mode=True)
+        return
+
+    if args.mirror or args.mirror_device:
+        if not args.mirror_device and send_ipc_command("mirror"):
+            return
+        mm = load_maus_mirror_module()
+        if mm is None:
+            notify(APP_NAME, "Không nạp được phân hệ maus_mirror.py.")
+            sys.exit(1)
+        mm.run_mirror_standalone(sys.modules[__name__], auto_serial=args.mirror_device)
         return
 
     if args.capture:

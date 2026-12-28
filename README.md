@@ -16,6 +16,11 @@ Lightweight Lightshot-style screenshot & annotation tool for **Linux, Windows, a
   - Floating draggable control bar: **MP4 / GIF** toggle, **15 / 30 / 60 fps**, audio source (**Off / System / Mic** on Linux PulseAudio/PipeWire), **Pause / Resume** (clean segment concat), elapsed timer, and quick post-record actions (**Open / Folder / Copy path / Upload**)
 - **1-Click Update Notification (MausBot-style):**
   - Automatically checks GitHub Releases in the background every 6 hours (zero delay on `PrtSc`), verifies package integrity against `SHA256SUMS.txt`, and shows a non-intrusive **⬆ Cập nhật ngay** banner on the overlay, recorder bar, and System Tray menu (updates in user-space on Linux/Windows/macOS without requiring `sudo`).
+- **MausMirror — Android Wireless QR Mirroring (`scrcpy` + `MausShot` Dock):**
+  - Open via `mausshot --mirror`, press `Ctrl+M` (or click **📱 Phản chiếu Android**) on the capture screen, or from the System Tray / **MausMirror (Android QR)** desktop app launcher.
+  - **Zero-APK Wireless QR Pairing:** Scan the generated QR code in Android 11+ *Developer options → Wireless debugging → Pair device with QR code* to auto-pair via mDNS and launch 60fps interactive mirroring + audio; also includes **1-click USB → Wi-Fi** unplugging.
+  - **Auto-Provisioned `scrcpy v5.x`:** Automatically downloads and SHA-256-verifies the official `Genymobile/scrcpy` portable runtime into user-space (supports Android 12–16 + audio without `sudo`).
+  - **Floating `MausMirror Dock`:** Snaps beside the phone window with **📸 Clean Phone Capture → MausShot Annotate/Upload**, **📌 Quick Pin**, **⏺ Native Phone MP4/GIF Recording + 1-click Catbox Link**, hardware navigation keys, drag-and-drop `.apk` install, **🧹 Clear App Data**, and **🐞 Logcat Crash Inspector**.
 
 ## 1-Command Auto-Setup (New Machine)
 
@@ -48,6 +53,7 @@ Download from [Releases](https://github.com/hathai2k2/mausshot/releases):
 - `mausshot --tray` — Run in System Tray with global hotkeys
 - `mausshot --capture` — Capture immediately (or trigger running Tray instance)
 - `mausshot --record` — Open selection overlay in video recording mode
+- `mausshot --mirror` — Open Android Wireless QR Mirroring & Device Hub (`--mirror-device SERIAL` to launch a device directly)
 - `mausshot --record-region X Y W H` — Open floating recorder bar directly for a region (optional `--auto-start`)
 - `mausshot --setup-hotkey` — Bind `PrtSc` on GNOME desktop and enable background update check timer (Linux)
 - `mausshot --autostart on|off` — Enable/disable login autostart
