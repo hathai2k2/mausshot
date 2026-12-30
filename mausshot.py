@@ -592,7 +592,7 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 GITHUB_REPO = os.environ.get("MAUSSHOT_UPDATE_REPO", "hathai2k2/mausshot")
 UPDATE_API_URL = os.environ.get(
     "MAUSSHOT_UPDATE_API_URL",
@@ -1202,14 +1202,15 @@ class MausShotOverlay(QWidget):
         self.update_btn_rect: QRectF | None = None
         self.update_close_rect: QRectF | None = None
         self.update_hover: str | None = None
-        self.mirror_pill_rect: QRectF | None = None
-        self.mirror_pill_hover: bool = False
+        self._x11_fs_applied: bool = False
         maybe_spawn_bg_update_check()
 
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setGeometry(vgeom)
@@ -1217,7 +1218,8 @@ class MausShotOverlay(QWidget):
 
     def _ensure_focus(self) -> None:
         if self.isVisible():
-            if is_xcb_platform():
+            if is_xcb_platform() and not self._x11_fs_applied:
+                self._x11_fs_applied = True
                 apply_x11_fullscreen_all_monitors(self)
             app_inst = QApplication.instance()
             if app_inst is None or not app_inst.platformName().startswith("wayland"):
@@ -1591,37 +1593,7 @@ class MausShotOverlay(QWidget):
             painter.setPen(QColor(245, 245, 250))
             painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, hint)
 
-        self._draw_mirror_quick_pill(painter)
         self._draw_update_banner(painter)
-
-    def _draw_mirror_quick_pill(self, painter: QPainter) -> None:
-        self.mirror_pill_rect = None
-        if self.has_selection or self.drag_mode is not None:
-            return
-        mon = self.monitor_for_point(self.mouse_pos)
-        p_font = QFont("Sans Serif", 9, QFont.Bold)
-        fm = QFontMetrics(p_font)
-        label = "📱 Phản chiếu Android (Ctrl+M)"
-        pw = fm.horizontalAdvance(label) + 24
-        ph = fm.height() + 14
-        px = float(mon.x() + mon.width() - pw - 16)
-        py = float(mon.y() + 14)
-        rect = QRectF(px, py, pw, ph)
-        self.mirror_pill_rect = rect
-
-        painter.save()
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setPen(QPen(QColor(168, 85, 247, 210) if self.mirror_pill_hover else QColor(82, 82, 107, 195), 1.2))
-        painter.setBrush(QColor(147, 51, 234, 235) if self.mirror_pill_hover else QColor(22, 22, 30, 236))
-        painter.drawRoundedRect(rect, 9, 9)
-        painter.setFont(p_font)
-        painter.setPen(QColor(255, 255, 255))
-        painter.drawText(rect, Qt.AlignCenter, label)
-        painter.restore()
-
-    def action_open_mirror(self) -> None:
-        spawn_detached(self_command("--mirror"))
-        self.close_app()
 
     def _draw_update_banner(self, painter: QPainter) -> None:
         self.update_btn_rect = None
@@ -1732,13 +1704,9 @@ class MausShotOverlay(QWidget):
             self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.has_selection and self.sel:
-            pt = QPointF(event.pos())
-
-        if not self.has_selection and self.drag_mode is None and self.mirror_pill_rect is not None and self.mirror_pill_rect.contains(pt):
-            self.action_open_mirror()
+        if event.button() != Qt.LeftButton:
             return
-
+        pt = QPointF(event.pos())
         if self.pending_update and self.drag_mode is None:
             if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
                 self.action_open_updater()
@@ -1752,8 +1720,8 @@ class MausShotOverlay(QWidget):
                 self.update_cursor()
                 self.update()
                 return
-            if self.active_tool is None and self.sel.contains(pt) and not self.hit_button(pt):
-                self.action_copy()
+        if self.has_selection and self.sel and self.active_tool is None and self.sel.contains(pt) and not self.hit_button(pt):
+            self.action_copy()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.RightButton:
@@ -1767,10 +1735,6 @@ class MausShotOverlay(QWidget):
             return
 
         pt = QPointF(event.pos())
-
-        if not self.has_selection and self.drag_mode is None and self.mirror_pill_rect is not None and self.mirror_pill_rect.contains(pt):
-            self.action_open_mirror()
-            return
 
         if self.pending_update and self.drag_mode is None:
             if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
@@ -1855,24 +1819,6 @@ class MausShotOverlay(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         pt = QPointF(event.pos())
-
-        if not self.has_selection and self.drag_mode is None and self.mirror_pill_rect is not None and self.mirror_pill_rect.contains(pt):
-            self.action_open_mirror()
-            return
-
-        if self.pending_update and self.drag_mode is None:
-            if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
-                self.action_open_updater()
-                return
-            if self.update_close_rect is not None and self.update_close_rect.contains(pt):
-                dismiss_cached_update(str(self.pending_update.get("latest_version", "")))
-                self.pending_update = None
-                self.update_btn_rect = None
-                self.update_close_rect = None
-                self.update_hover = None
-                self.update_cursor()
-                self.update()
-                return
         self.mouse_pos = pt
 
         if self.drag_mode == "creating":
@@ -1924,10 +1870,6 @@ class MausShotOverlay(QWidget):
 
         old_hover = self.hover_btn
         old_upd_hover = self.update_hover
-        old_mir_hover = self.mirror_pill_hover
-        self.mirror_pill_hover = bool(
-            not self.has_selection and self.drag_mode is None and self.mirror_pill_rect is not None and self.mirror_pill_rect.contains(pt)
-        )
         self.update_hover = None
         if self.pending_update and self.drag_mode is None:
             if self.update_btn_rect is not None and self.update_btn_rect.contains(pt):
@@ -1937,8 +1879,7 @@ class MausShotOverlay(QWidget):
         self.hover_btn = self.hit_button(pt) if (self.has_selection and self.update_hover is None) else None
         self.update_cursor()
         if (
-            old_mir_hover != self.mirror_pill_hover
-            or old_upd_hover != self.update_hover
+            old_upd_hover != self.update_hover
             or (old_hover is None) != (self.hover_btn is None)
             or (old_hover and self.hover_btn and old_hover["id"] != self.hover_btn["id"])
             or not self.has_selection
@@ -2058,10 +1999,6 @@ class MausShotOverlay(QWidget):
             else:
                 self.record_mode = not self.record_mode
                 self.update()
-            return
-
-        if ctrl and key == Qt.Key_M:
-            self.action_open_mirror()
             return
 
         if key in (Qt.Key_Return, Qt.Key_Enter) and self.has_selection and self.text_editor is None:
@@ -4121,7 +4058,11 @@ def upload_file_with_fallback(file_path: str, is_video: bool) -> tuple[bool, str
         if os.path.exists(win_curl):
             curl_bin = win_curl
 
-    # Ordered by permanence and size limit; tmpfiles.org uses a completely separate domain/CDN.
+    # Ordered by permanence and reliability:
+    # 1. catbox.moe (permanent, <= 200 MB, 2 attempts to survive transient empty-200 hiccups)
+    # 2. qu.ax (30 days, <= 256 MB, direct link, no auth)
+    # 3. gofile.io (long-lived while active, supports large files)
+    # 4. tmpfiles.org (48h explicit expire=172800 instead of default 1h, <= 100 MB)
     hosts: list[dict] = []
     if file_size <= 200 * 1024 * 1024:
         hosts.append({
@@ -4130,22 +4071,34 @@ def upload_file_with_fallback(file_path: str, is_video: bool) -> tuple[bool, str
             "fields": [("reqtype", "fileupload")],
             "file_field": "fileToUpload",
             "parser": "plain",
+            "retries": 2,
+        })
+    if file_size <= 256 * 1024 * 1024:
+        hosts.append({
+            "name": "qu.ax (30 ngày)",
+            "url": "https://qu.ax/upload.php",
+            "fields": [],
+            "file_field": "files[]",
+            "parser": "quax",
+            "retries": 1,
         })
     if file_size <= 1024 * 1024 * 1024:
         hosts.append({
-            "name": "litterbox.catbox.moe (72h)",
-            "url": "https://litterbox.catbox.moe/resources/internals/api.php",
-            "fields": [("reqtype", "fileupload"), ("time", "72h")],
-            "file_field": "fileToUpload",
-            "parser": "plain",
+            "name": "gofile.io",
+            "url": "https://upload.gofile.io/uploadfile",
+            "fields": [],
+            "file_field": "file",
+            "parser": "gofile",
+            "retries": 1,
         })
     if file_size <= 100 * 1024 * 1024:
         hosts.append({
-            "name": "tmpfiles.org",
+            "name": "tmpfiles.org (48h)",
             "url": "https://tmpfiles.org/api/v1/upload",
-            "fields": [],
+            "fields": [("expire", "172800")],
             "file_field": "file",
             "parser": "tmpfiles",
+            "retries": 1,
         })
 
     if not hosts:
@@ -4153,39 +4106,68 @@ def upload_file_with_fallback(file_path: str, is_video: bool) -> tuple[bool, str
 
     errors: list[str] = []
     for h in hosts:
-        if curl_bin:
-            form_fields = [f"{k}={v}" for k, v in h["fields"]]
-            # Escape commas/semicolons not needed for @path in curl -F when quoting isn't used; pass list safely.
-            form_fields.append(f'{h["file_field"]}=@{file_path}')
-            ok, raw = _upload_via_curl(curl_bin, h["url"], form_fields, timeout_sec)
-        else:
-            ok, raw = _upload_via_urllib(h["url"], h["fields"], h["file_field"], file_path, timeout_sec)
+        attempts = max(1, int(h.get("retries", 1)))
+        for attempt in range(attempts):
+            if curl_bin:
+                form_fields = [f"{k}={v}" for k, v in h["fields"]]
+                form_fields.append(f'{h["file_field"]}=@{file_path}')
+                ok, raw = _upload_via_curl(curl_bin, h["url"], form_fields, timeout_sec)
+            else:
+                ok, raw = _upload_via_urllib(h["url"], h["fields"], h["file_field"], file_path, timeout_sec)
 
-        if not ok:
-            err_msg = f"{h['name']}: {raw[:160]}"
-            _log_upload(f"FAIL {err_msg}")
+            if not ok:
+                err_msg = f"{h['name']}: {raw[:160]}"
+                _log_upload(f"FAIL {err_msg}")
+                if attempt + 1 < attempts:
+                    time.sleep(0.8)
+                    continue
+                errors.append(err_msg)
+                break
+
+            link = ""
+            parser_kind = h["parser"]
+            if parser_kind == "tmpfiles":
+                try:
+                    data = json.loads(raw)
+                    cand = str(data.get("data", {}).get("url", "")).strip()
+                    if cand.startswith("http"):
+                        link = cand
+                except Exception:
+                    pass
+            elif parser_kind == "quax":
+                try:
+                    data = json.loads(raw)
+                    files_list = data.get("files") or []
+                    if files_list and isinstance(files_list[0], dict):
+                        cand = str(files_list[0].get("url", "")).strip()
+                        if cand.startswith("http"):
+                            link = cand
+                except Exception:
+                    pass
+            elif parser_kind == "gofile":
+                try:
+                    data = json.loads(raw)
+                    cand = str(data.get("data", {}).get("downloadPage", "")).strip()
+                    if cand.startswith("http"):
+                        link = cand
+                except Exception:
+                    pass
+            elif raw.startswith("http://") or raw.startswith("https://"):
+                first_line = raw.splitlines()[0].strip()
+                if len(first_line) > 12:
+                    link = first_line
+
+            if link:
+                _log_upload(f"OK {h['name']} ({file_size} bytes) -> {link}")
+                return True, link, h["name"]
+
+            err_msg = f"{h['name']}: phản hồi lạ ({raw[:100]})"
+            _log_upload(f"BAD_RESP {err_msg}")
+            if attempt + 1 < attempts:
+                time.sleep(0.8)
+                continue
             errors.append(err_msg)
-            continue
-
-        link = ""
-        if h["parser"] == "tmpfiles":
-            try:
-                data = json.loads(raw)
-                cand = str(data.get("data", {}).get("url", "")).strip()
-                if cand.startswith("http"):
-                    link = cand
-            except Exception:
-                pass
-        elif raw.startswith("http://") or raw.startswith("https://"):
-            link = raw.splitlines()[0].strip()
-
-        if link:
-            _log_upload(f"OK {h['name']} ({file_size} bytes) -> {link}")
-            return True, link, h["name"]
-
-        err_msg = f"{h['name']}: phản hồi lạ ({raw[:100]})"
-        _log_upload(f"BAD_RESP {err_msg}")
-        errors.append(err_msg)
+            break
 
     return False, " | ".join(errors) if errors else "Không có host upload khả dụng.", ""
 
@@ -5787,7 +5769,6 @@ class MausShotTrayApp(QObject):
         self.app = app
         self.overlay: MausShotOverlay | None = None
         self.update_dialog: MausShotUpdateDialog | None = None
-        self.mirror_hub = None
         self.pending_update: dict | None = get_cached_pending_update(ignore_dismissed=True)
         self.capturing = False
         self.win_filter: WinHotKeyFilter | None = None
@@ -5857,10 +5838,6 @@ class MausShotTrayApp(QObject):
         act_record = QAction("Quay video màn hình", menu)
         act_record.triggered.connect(lambda: QTimer.singleShot(180, lambda: self.start_capture(True)))
         menu.addAction(act_record)
-
-        act_mirror = QAction("📱 Phản chiếu Android (QR)", menu)
-        act_mirror.triggered.connect(self._open_mirror_hub)
-        menu.addAction(act_mirror)
 
         hotkey_str = " / ".join(self.active_labels) if self.active_labels else "Chưa bật phím tắt"
         act_hk = QAction(f"Phím tắt: {hotkey_str}", menu)
@@ -5951,21 +5928,6 @@ class MausShotTrayApp(QObject):
         self.update_dialog.raise_()
         self.update_dialog.activateWindow()
 
-    def _open_mirror_hub(self) -> None:
-        mm = load_maus_mirror_module()
-        if mm is None:
-            notify(APP_NAME, "Không tìm thấy phân hệ maus_mirror.py.")
-            return
-        if self.mirror_hub is not None:
-            self.mirror_hub.show()
-            self.mirror_hub.raise_()
-            self.mirror_hub.activateWindow()
-            return
-        self.mirror_hub = mm.MausMirrorHubDialog(sys.modules[__name__], standalone=False)
-        self.mirror_hub.show()
-        self.mirror_hub.raise_()
-        self.mirror_hub.activateWindow()
-
     def _restart_tray_after_linux_update(self, new_ver: str) -> None:
         spawn_detached(self_command("--tray", "--just-updated", new_ver))
         self.quit_tray()
@@ -5992,8 +5954,6 @@ class MausShotTrayApp(QObject):
                 data = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
                 if "quit" in data:
                     QTimer.singleShot(20, self.quit_tray)
-                elif "mirror" in data:
-                    QTimer.singleShot(20, self._open_mirror_hub)
                 elif "record" in data:
                     QTimer.singleShot(20, lambda: self.trigger_capture(True))
                 elif "capture" in data:
@@ -6042,61 +6002,76 @@ class MausShotTrayApp(QObject):
         if self.overlay is not None:
             self.overlay.hide()
             self.overlay = None
-        if self.mirror_hub is not None:
-            for d in list(getattr(self.mirror_hub, "active_docks", {}).values()):
-                d.close_session()
-            for c in list(getattr(self.mirror_hub, "active_companions", {}).values()):
-                c.close()
-            self.mirror_hub.cleanup()
-            self.mirror_hub.hide()
         self.cleanup()
         self.app.quit()
 
 
-def load_maus_mirror_module():
-    """Lazy-import maus_mirror so PrtSc capture keeps 0ms startup overhead.
+def run_annotate_image(img_path: str, delete_after: bool = False) -> None:
+    """Open an existing image file centered inside MausShotOverlay for annotation/pin/upload."""
+    app = QApplication(sys.argv)
+    app.setWindowIcon(build_app_icon())
 
-    If a Linux v1.4.0 user upgraded via 1-click update (which only copied mausshot.py
-    to ~/.local/share/mausshot-runtime/), auto-fetch maus_mirror.py once from the matching
-    GitHub release tarball into runtime_dir.
-    """
-    search_dirs = [os.path.dirname(os.path.abspath(__file__))]
-    if sys.platform.startswith("linux"):
-        search_dirs.extend([_linux_runtime_dir(), "/opt/mausshot"])
-    for d in search_dirs:
-        if d and os.path.isdir(d) and d not in sys.path:
-            sys.path.insert(0, d)
-    try:
-        import maus_mirror
-        return maus_mirror
-    except ImportError:
-        pass
-
-    if sys.platform.startswith("linux"):
-        rt_dir = _linux_runtime_dir()
-        tar_url = f"https://github.com/{GITHUB_REPO}/releases/download/v{APP_VERSION}/mausshot-v{APP_VERSION}-linux.tar.gz"
-        tmp_d = tempfile.mkdtemp(prefix="mausmirror_fetch_")
+    src_pm = QPixmap(img_path)
+    if delete_after:
         try:
-            tar_p = os.path.join(tmp_d, "pkg.tar.gz")
-            _http_download_file(tar_url, tar_p, timeout=45)
-            ext_d = os.path.join(tmp_d, "ext")
-            os.makedirs(ext_d, exist_ok=True)
-            _safe_extract_tar_gz(tar_p, ext_d)
-            for root_d, _dirs, files in os.walk(ext_d):
-                if "maus_mirror.py" in files:
-                    os.makedirs(rt_dir, exist_ok=True)
-                    for fn in ("maus_mirror.py", "maus_companion.py", "mausmirror-companion.apk", "mausmirror-lite.apk"):
-                        if fn in files:
-                            shutil.copy2(os.path.join(root_d, fn), os.path.join(rt_dir, fn))
-                    if rt_dir not in sys.path:
-                        sys.path.insert(0, rt_dir)
-                    import maus_mirror
-                    return maus_mirror
-        except Exception:
+            os.remove(img_path)
+        except OSError:
             pass
-        finally:
-            shutil.rmtree(tmp_d, ignore_errors=True)
-    return None
+    if src_pm.isNull():
+        notify(APP_NAME, f"Không mở được ảnh để chú thích: {img_path}")
+        sys.exit(1)
+
+    full_pm, vgeom, monitors = capture_virtual_desktop(app)
+    primary = app.primaryScreen()
+    if full_pm.isNull() or vgeom.isEmpty():
+        sg = primary.geometry() if primary else QRect(0, 0, 1920, 1080)
+        vgeom = sg
+        monitors = [QRect(0, 0, sg.width(), sg.height())]
+        full_pm = QPixmap(sg.size())
+        full_pm.fill(QColor("#111118"))
+
+    from PyQt5.QtGui import QCursor
+    cur_scr = QGuiApplication.screenAt(QCursor.pos()) or primary
+    if cur_scr is not None:
+        sg = cur_scr.geometry()
+        mon_rect = QRect(sg.x() - vgeom.x(), sg.y() - vgeom.y(), sg.width(), sg.height())
+    else:
+        mon_rect = monitors[0] if monitors else QRect(0, 0, vgeom.width(), vgeom.height())
+
+    avail_w = max(240, int(mon_rect.width() * 0.78))
+    avail_h = max(320, int(mon_rect.height() * 0.80))
+    disp_pm = src_pm
+    if disp_pm.width() > avail_w or disp_pm.height() > avail_h:
+        disp_pm = disp_pm.scaled(avail_w, avail_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+    px = mon_rect.x() + (mon_rect.width() - disp_pm.width()) // 2
+    py = mon_rect.y() + (mon_rect.height() - disp_pm.height()) // 2
+
+    canvas = QPixmap(full_pm)
+    canvas.setDevicePixelRatio(1.0)
+    painter = QPainter(canvas)
+    painter.fillRect(0, 0, canvas.width(), canvas.height(), QColor(10, 10, 16, 175))
+    painter.setPen(QPen(QColor(168, 85, 247, 150), 2))
+    painter.drawRect(px - 2, py - 2, disp_pm.width() + 3, disp_pm.height() + 3)
+    painter.drawPixmap(px, py, disp_pm)
+    painter.end()
+
+    overlay = MausShotOverlay(canvas, vgeom, monitors, record_mode=False)
+    overlay.sel = QRectF(float(px), float(py), float(disp_pm.width()), float(disp_pm.height()))
+    overlay.has_selection = True
+    overlay.setCursor(Qt.ArrowCursor)
+
+    def handle_signal(_signum, _frame) -> None:
+        overlay.close_app()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+    sig_pump = QTimer()
+    sig_pump.timeout.connect(lambda: None)
+    sig_pump.start(150)
+
+    show_overlay_for_platform(overlay)
+    app.exec_()
 
 
 def run_capture_once(record_mode: bool = False) -> None:
@@ -6191,8 +6166,10 @@ def main() -> None:
     parser.add_argument("--upload", metavar="PNG", help="Upload screenshot and copy link")
     parser.add_argument("--upload-file", metavar="FILE", help="Upload video/image file without deleting it")
     parser.add_argument("--record", action="store_true", help="Open selection overlay in video recording mode")
-    parser.add_argument("--mirror", action="store_true", help="Open Android QR Wireless Mirroring & Scrcpy Dock Hub")
-    parser.add_argument("--mirror-device", metavar="SERIAL", default="", help="Immediately mirror a specific Android device serial")
+    parser.add_argument("--annotate", metavar="PNG", help="Open an existing image in the annotation overlay")
+    parser.add_argument("--annotate-temp", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--mirror", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--mirror-device", metavar="SERIAL", default="", help=argparse.SUPPRESS)
     parser.add_argument(
         "--record-region",
         nargs=4,
@@ -6276,14 +6253,17 @@ def main() -> None:
         run_capture_once(record_mode=True)
         return
 
+    if args.annotate:
+        run_annotate_image(args.annotate, delete_after=args.annotate_temp)
+        return
+
     if args.mirror or args.mirror_device:
-        if not args.mirror_device and send_ipc_command("mirror"):
+        mm_bin = shutil.which("mausmirror")
+        if mm_bin:
+            cmd = [mm_bin] + (["--device", args.mirror_device] if args.mirror_device else [])
+            spawn_detached(cmd)
             return
-        mm = load_maus_mirror_module()
-        if mm is None:
-            notify(APP_NAME, "Không nạp được phân hệ maus_mirror.py.")
-            sys.exit(1)
-        mm.run_mirror_standalone(sys.modules[__name__], auto_serial=args.mirror_device)
+        notify(APP_NAME, "MausMirror đã tách thành app riêng (`mausmirror` — github.com/hathai2k2/mausmirror).")
         return
 
     if args.capture:

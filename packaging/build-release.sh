@@ -19,10 +19,6 @@ mkdir -p \
   "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps"
 
 install -m 0755 "$ROOT_DIR/mausshot.py" "$DEB_STAGE/opt/mausshot/mausshot.py"
-install -m 0644 "$ROOT_DIR/maus_mirror.py" "$DEB_STAGE/opt/mausshot/maus_mirror.py"
-install -m 0644 "$ROOT_DIR/maus_companion.py" "$DEB_STAGE/opt/mausshot/maus_companion.py"
-install -m 0644 "$ROOT_DIR/mausmirror-companion.apk" "$DEB_STAGE/opt/mausshot/mausmirror-companion.apk"
-install -m 0644 "$ROOT_DIR/mausmirror-lite.apk" "$DEB_STAGE/opt/mausshot/mausmirror-lite.apk"
 install -m 0644 "$ROOT_DIR/mausshot.svg" "$DEB_STAGE/opt/mausshot/mausshot.svg"
 printf '%s\n' "${VERSION}" > "$DEB_STAGE/opt/mausshot/VERSION"
 chmod 0644 "$DEB_STAGE/opt/mausshot/VERSION"
@@ -57,20 +53,6 @@ StartupNotify=false
 EOF
 chmod 0644 "$DEB_STAGE/usr/share/applications/mausshot.desktop"
 
-cat > "$DEB_STAGE/usr/share/applications/mausshot-mirror.desktop" <<'EOF'
-[Desktop Entry]
-Name=MausMirror (Android QR)
-Comment=Android Wireless QR Screen Mirroring with Scrcpy & MausShot Dock
-Exec=/usr/bin/mausshot --mirror
-Icon=mausshot
-Terminal=false
-Type=Application
-Categories=Utility;Development;
-Keywords=android;scrcpy;mirror;qr;adb;mausshot;
-StartupNotify=false
-EOF
-chmod 0644 "$DEB_STAGE/usr/share/applications/mausshot-mirror.desktop"
-
 INSTALLED_KB="$(du -sk "$DEB_STAGE/opt" "$DEB_STAGE/usr" | awk '{s+=$1} END{print s}')"
 
 cat > "$DEB_STAGE/DEBIAN/control" <<EOF
@@ -84,11 +66,10 @@ Maintainer: hathai2k2 <hathai0217@gmail.com>
 Depends: python3 (>= 3.8), python3-pyqt5, python3-pyqt5.qtx11extras, python3-pyqt5.qtsvg, libnotify-bin, curl, ffmpeg
 Recommends: wl-clipboard, x11-utils, python3-gi, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-good
 Homepage: https://github.com/hathai2k2/mausshot
-Description: Lightweight Lightshot-style screenshot, screen recording & Android QR mirroring tool
+Description: Lightweight Lightshot-style screenshot, annotation & screen recording tool
  Multi-monitor X11/Wayland screenshot overlay with floating annotation tools,
- quick copy/save/pin/upload actions, region video recording (MP4/GIF, audio,
- pause/resume), and zero-APK Android Wireless QR screen mirroring (scrcpy +
- MausMirror Dock with 1-click phone capture, GIF bug reports, Clear App Data & Logcat Crash).
+ quick copy/save/pin/upload actions (catbox.moe / qu.ax / gofile.io / tmpfiles 48h),
+ and region video recording (MP4/GIF, audio, pause/resume).
 EOF
 
 cat > "$DEB_STAGE/DEBIAN/postinst" <<'EOF'
@@ -111,10 +92,6 @@ rm -rf "$DEB_STAGE"
 TAR_STAGE="$DIST_DIR/mausshot-v${VERSION}-linux"
 mkdir -p "$TAR_STAGE"
 install -m 0755 "$ROOT_DIR/mausshot.py" "$TAR_STAGE/mausshot.py"
-install -m 0644 "$ROOT_DIR/maus_mirror.py" "$TAR_STAGE/maus_mirror.py"
-install -m 0644 "$ROOT_DIR/maus_companion.py" "$TAR_STAGE/maus_companion.py"
-install -m 0644 "$ROOT_DIR/mausmirror-companion.apk" "$TAR_STAGE/mausmirror-companion.apk"
-install -m 0644 "$ROOT_DIR/mausmirror-lite.apk" "$TAR_STAGE/mausmirror-lite.apk"
 install -m 0644 "$ROOT_DIR/mausshot.svg" "$TAR_STAGE/mausshot.svg"
 printf '%s\n' "${VERSION}" > "$TAR_STAGE/VERSION"
 chmod 0644 "$TAR_STAGE/VERSION"

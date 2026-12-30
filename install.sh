@@ -58,18 +58,7 @@ Keywords=screenshot;capture;lightshot;mausshot;
 StartupNotify=false
 EOF
 
-cat > "$APPS_DIR/mausshot-mirror.desktop" <<EOF
-[Desktop Entry]
-Name=MausMirror (Android QR)
-Comment=Phản chiếu và điều khiển màn hình Android qua mã QR (scrcpy + MausShot)
-Exec=$BIN_DIR/mausshot --mirror
-Icon=$APP_DIR/mausshot.svg
-Terminal=false
-Type=Application
-Categories=Utility;Development;
-Keywords=android;scrcpy;mirror;qr;adb;mausshot;
-StartupNotify=false
-EOF
+rm -f "$APPS_DIR/mausshot-mirror.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 # Bind PrtSc and Ctrl+Alt+S on Ubuntu GNOME only for the real user desktop session
