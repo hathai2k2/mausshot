@@ -592,7 +592,7 @@ from PyQt5.QtWidgets import (
 )
 
 APP_NAME = "MausShot"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 GITHUB_REPO = os.environ.get("MAUSSHOT_UPDATE_REPO", "hathai2k2/mausshot")
 UPDATE_API_URL = os.environ.get(
     "MAUSSHOT_UPDATE_API_URL",
@@ -651,7 +651,11 @@ def is_xcb_platform() -> bool:
 
 def show_overlay_for_platform(overlay: "MausShotOverlay") -> None:
     if sys.platform.startswith("linux"):
-        overlay.showFullScreen()
+        if is_xcb_platform():
+            overlay.setGeometry(overlay.vgeom)
+            overlay.show()
+        else:
+            overlay.showFullScreen()
     else:
         overlay.show()
 
@@ -777,8 +781,12 @@ def spawn_detached(args: list[str]) -> None:
     subprocess.Popen(args, **kwargs)
 
 
-def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
-    """Ask the X11 window manager to fullscreen across all monitors without grabbing input."""
+def apply_x11_fullscreen_all_monitors(widget: QWidget, pre_map: bool = False) -> None:
+    """Ask the X11 window manager to fullscreen across all monitors without grabbing input.
+
+    When pre_map=True, sets _NET_WM_FULLSCREEN_MONITORS via XChangeProperty before the
+    window is mapped so Mutter/KWin/XFWM span all monitors on Frame 1 with zero jump/flicker.
+    """
     if not sys.platform.startswith("linux"):
         return
     dpy_ptr = None
@@ -790,6 +798,17 @@ def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
         xlib.XDefaultRootWindow.restype = ctypes.c_ulong
         xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
         xlib.XInternAtom.restype = ctypes.c_ulong
+        xlib.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        xlib.XChangeProperty.restype = ctypes.c_int
         xlib.XSendEvent.argtypes = [
             ctypes.c_void_p,
             ctypes.c_ulong,
@@ -838,6 +857,7 @@ def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
             xlib.XSendEvent(dpy_ptr, root_id, 0, 0x180000, ctypes.byref(ev))
 
         # Span _NET_WM_FULLSCREEN_MONITORS across all Xinerama monitors
+        mon_indices: list[int] | None = None
         try:
             xin = ctypes.cdll.LoadLibrary("libXinerama.so.1")
 
@@ -861,21 +881,40 @@ def apply_x11_fullscreen_all_monitors(widget: QWidget) -> None:
                 bot_idx = max(range(len(infos)), key=lambda i: infos[i].y_org + infos[i].height)
                 left_idx = min(range(len(infos)), key=lambda i: infos[i].x_org)
                 right_idx = max(range(len(infos)), key=lambda i: infos[i].x_org + infos[i].width)
-                send_root_msg(
-                    b"_NET_WM_FULLSCREEN_MONITORS",
-                    [top_idx, bot_idx, left_idx, right_idx, 1],
-                )
+                mon_indices = [top_idx, bot_idx, left_idx, right_idx]
             if screens:
                 xin.XFree(screens)
         except Exception:
             pass
 
-        fs_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_FULLSCREEN", 0)
-        above_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_ABOVE", 0)
-        skip_tb = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_SKIP_TASKBAR", 0)
-        skip_pg = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_SKIP_PAGER", 0)
-        send_root_msg(b"_NET_WM_STATE", [1, fs_atom, above_atom, 1, 0])
-        send_root_msg(b"_NET_WM_STATE", [1, skip_tb, skip_pg, 1, 0])
+        if mon_indices is not None:
+            fs_mon_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_FULLSCREEN_MONITORS", 0)
+            if fs_mon_atom:
+                arr = (ctypes.c_long * 4)(*mon_indices)
+                # XA_CARDINAL = 6, format = 32, PropModeReplace = 0
+                xlib.XChangeProperty(dpy_ptr, win_id, fs_mon_atom, 6, 32, 0, arr, 4)
+            if not pre_map:
+                send_root_msg(b"_NET_WM_FULLSCREEN_MONITORS", [*mon_indices, 1])
+
+        if pre_map:
+            wm_state_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE", 0)
+            fs_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_FULLSCREEN", 0)
+            above_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_ABOVE", 0)
+            skip_tb = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_SKIP_TASKBAR", 0)
+            skip_pg = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_SKIP_PAGER", 0)
+            if wm_state_atom:
+                atoms = [a for a in (fs_atom, above_atom, skip_tb, skip_pg) if a]
+                if atoms:
+                    arr_a = (ctypes.c_ulong * len(atoms))(*atoms)
+                    # XA_ATOM = 4, format = 32, PropModeReplace = 0
+                    xlib.XChangeProperty(dpy_ptr, win_id, wm_state_atom, 4, 32, 0, arr_a, len(atoms))
+        else:
+            fs_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_FULLSCREEN", 0)
+            above_atom = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_ABOVE", 0)
+            skip_tb = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_SKIP_TASKBAR", 0)
+            skip_pg = xlib.XInternAtom(dpy_ptr, b"_NET_WM_STATE_SKIP_PAGER", 0)
+            send_root_msg(b"_NET_WM_STATE", [1, fs_atom, above_atom, 1, 0])
+            send_root_msg(b"_NET_WM_STATE", [1, skip_tb, skip_pg, 1, 0])
         xlib.XFlush(dpy_ptr)
     except Exception:
         pass
@@ -1205,9 +1244,10 @@ class MausShotOverlay(QWidget):
         self._x11_fs_applied: bool = False
         maybe_spawn_bg_update_check()
 
-        self.setWindowFlags(
-            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
-        )
+        flags = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        if is_xcb_platform():
+            flags |= Qt.X11BypassWindowManagerHint
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self.setAttribute(Qt.WA_NoSystemBackground, True)
@@ -1218,9 +1258,8 @@ class MausShotOverlay(QWidget):
 
     def _ensure_focus(self) -> None:
         if self.isVisible():
-            if is_xcb_platform() and not self._x11_fs_applied:
-                self._x11_fs_applied = True
-                apply_x11_fullscreen_all_monitors(self)
+            if is_xcb_platform() and self.geometry() != self.vgeom:
+                self.setGeometry(self.vgeom)
             app_inst = QApplication.instance()
             if app_inst is None or not app_inst.platformName().startswith("wayland"):
                 self.activateWindow()
@@ -1231,7 +1270,7 @@ class MausShotOverlay(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._ensure_focus()
-        QTimer.singleShot(50, self._ensure_focus)
+        QTimer.singleShot(40, self._ensure_focus)
 
     def _finish_session(self) -> None:
         if self._finished:
@@ -1435,7 +1474,9 @@ class MausShotOverlay(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.drawPixmap(0, 0, self.full_pixmap)
+        ox = self.vgeom.x() - self.x()
+        oy = self.vgeom.y() - self.y()
+        painter.drawPixmap(ox, oy, self.full_pixmap)
 
         if self.sel:
             s = self.sel
@@ -1575,9 +1616,9 @@ class MausShotOverlay(QWidget):
             painter.fillRect(self.rect(), QColor(0, 0, 0, 115))
             mon = self.monitor_for_point(self.mouse_pos)
             hint = (
-                "Kéo chọn vùng để quay video  ·  Ctrl+A chọn màn  ·  Ctrl+M phản chiếu Android  ·  Esc hủy"
+                "Kéo chọn vùng để quay video  ·  Ctrl+A chọn màn  ·  Esc hủy"
                 if self.record_mode
-                else "Kéo để chọn vùng  ·  Ctrl+A chọn màn  ·  Ctrl+R quay video  ·  Ctrl+M phản chiếu Android  ·  Esc hủy"
+                else "Kéo để chọn vùng  ·  Ctrl+A chọn màn  ·  Ctrl+R quay video  ·  Esc hủy"
             )
             font = QFont("Sans Serif", 10)
             painter.setFont(font)
